@@ -36,7 +36,7 @@ container; Caddy terminates HTTPS and forwards `POST /regon` to it.
 5. Check it:
 
    ```bash
-   curl -s https://mcp.smartmobilehouse.com/regon \
+   curl -s https://mcp.example.com/regon \
      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
      -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
    ```

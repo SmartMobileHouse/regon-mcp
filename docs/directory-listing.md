@@ -16,7 +16,7 @@ portal's: name 100 characters, one-liner 200, description 2,000.
 | Documentation URL | <https://github.com/SmartMobileHouse/regon-mcp#readme> |
 | Privacy policy URL | <https://github.com/SmartMobileHouse/regon-mcp/blob/main/PRIVACY.md> |
 | Support contact | <https://github.com/SmartMobileHouse/regon-mcp/issues> |
-| Icon | `docs/icon.svg` (vector) or `docs/icon.png` (512 × 512) |
+| Icon | The Smart Mobile House logo: `docs/icon.svg` (vector) or `docs/icon.png` (512 × 512, white background) |
 | Company | Smart Mobile House, <https://smartmobilehouse.com> |
 
 **One-liner**

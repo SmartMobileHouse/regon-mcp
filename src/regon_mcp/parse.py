@@ -28,6 +28,12 @@ from .errors import RegonProtocolError
 # Generous ceiling for a single REGON payload (real ones are a few KB).
 _MAX_INNER_BYTES = 8 * 1024 * 1024
 
+# Bounds on what one response may hand to the caller. Real results are far
+# smaller: a search returns at most 20 rows, a local-unit list a few hundred.
+_MAX_ROWS = 2000
+_MAX_FIELDS = 200
+_MAX_FIELD_CHARS = 2000
+
 # Friendly snake_case names for the fields returned by DaneSzukajPodmioty.
 _SEARCH_FIELDS = {
     "Regon": "regon",
@@ -64,7 +70,7 @@ def _snake(name: str) -> str:
 
 
 def _text(element: Element) -> Optional[str]:
-    value = (element.text or "").strip()
+    value = (element.text or "").strip()[:_MAX_FIELD_CHARS]
     return value or None
 
 
@@ -80,10 +86,13 @@ def _rows(inner_xml: str) -> list[Element]:
     if len(inner.encode("utf-8", "ignore")) > _MAX_INNER_BYTES:
         raise RegonProtocolError("REGON payload exceeds the maximum allowed size")
     try:
-        root = _safe_fromstring(inner)
+        root = _safe_fromstring(inner, forbid_dtd=True)
     except (ParseError, ValueError) as exc:
         raise RegonProtocolError(f"could not parse REGON XML payload: {exc}") from exc
-    return list(root.findall("dane"))
+    rows = list(root.findall("dane"))
+    if len(rows) > _MAX_ROWS or any(len(row) > _MAX_FIELDS for row in rows):
+        raise RegonProtocolError("REGON payload has more rows or fields than expected")
+    return rows
 
 
 def parse_search_results(inner_xml: str) -> list[dict]:

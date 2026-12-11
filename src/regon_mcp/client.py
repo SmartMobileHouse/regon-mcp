@@ -15,15 +15,16 @@ Session handling:
 
 from __future__ import annotations
 
-import html
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Sequence
+from xml.etree.ElementTree import Element, ParseError
 from xml.sax.saxutils import escape
 
 import httpx
+from defusedxml.ElementTree import fromstring as _safe_fromstring
 
 from . import parse as _parse
 from .envelopes import NS_ACTION, build_envelope
@@ -60,38 +61,63 @@ _SESSION_TTL = 30 * 60
 # GUS accepts at most 20 identifiers in one batch search.
 MAX_BATCH = 20
 
-# Reject absurdly large HTTP bodies before we try to parse them.
+# Abandon absurdly large HTTP bodies while reading them.
 _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 
-_ENVELOPE_RE = re.compile(r"<(?:\w+:)?Envelope\b.*</(?:\w+:)?Envelope>", re.S)
+# Logging out is a courtesy to GUS; never let it hold a worker for long.
+_LOGOUT_TIMEOUT = 5.0
+
 # Fault text that indicates the session (sid) was rejected/expired.
 _SESSION_FAULT_RE = re.compile(
     r"sesj|session|zaloguj|identyfikator|uwierzytelni|authentic", re.I
 )
+# A fault message is shown to people; cap what an upstream can put in one.
+_MAX_FAULT_CHARS = 300
+
+# BIR1 answers with MTOM: the SOAP envelope sits inside a MIME multipart body.
+# These two only locate where the envelope starts and ends in that wrapper;
+# everything inside it is read by a real XML parser, never by pattern matching.
+_ENVELOPE_OPEN_RE = re.compile(r"<(?:\w{1,32}:)?Envelope\b")
+_ENVELOPE_CLOSE = "Envelope>"
 
 
-def _extract_envelope(raw: str) -> str:
-    match = _ENVELOPE_RE.search(raw)
-    if not match:
+def _parse_envelope(raw: str) -> Element:
+    """Cut the SOAP envelope out of the MIME wrapper and parse it safely."""
+    start = _ENVELOPE_OPEN_RE.search(raw)
+    end = raw.rfind(_ENVELOPE_CLOSE)
+    if not start or end < start.end():
         raise RegonProtocolError("no SOAP envelope found in the response")
-    return match.group(0)
+    document = raw[start.start() : end + len(_ENVELOPE_CLOSE)]
+    try:
+        # defusedxml: no DTDs, no entity expansion, no external references.
+        return _safe_fromstring(document, forbid_dtd=True)
+    except (ParseError, ValueError) as exc:
+        raise RegonProtocolError("the SOAP envelope in the response is not valid XML") from exc
+
+
+def _find(root: Element, name: str) -> Optional[Element]:
+    """First element called ``name``, whatever namespace it is in."""
+    for element in root.iter():
+        tag = element.tag
+        if isinstance(tag, str) and (tag == name or tag.endswith("}" + name)):
+            return element
+    return None
 
 
 def _result_text(raw: str, tag: str) -> str:
-    """Return the (unescaped) text of ``<tag>`` from a SOAP response body.
+    """Return the text of ``<tag>`` from a SOAP response body.
 
     Raises ``RegonSessionError`` for a session-related SOAP fault (recoverable by
     re-login) and ``RegonProtocolError`` for any other fault or missing element.
     """
-    envelope = _extract_envelope(raw)
-    if re.search(rf"<{tag}\s*/>", envelope):
-        return ""
-    match = re.search(rf"<{tag}(?:\s[^>]*)?>(.*?)</{tag}>", envelope, re.S)
-    if match:
-        return html.unescape(match.group(1))
-    fault = re.search(r"<(?:\w+:)?Text[^>]*>(.*?)</(?:\w+:)?Text>", envelope, re.S)
-    if fault:
-        message = fault.group(1).strip()
+    envelope = _parse_envelope(raw)
+    result = _find(envelope, tag)
+    if result is not None:
+        return result.text or ""
+    fault = _find(envelope, "Fault")
+    reason = _find(fault, "Text") if fault is not None else None
+    if reason is not None:
+        message = (reason.text or "").strip()[:_MAX_FAULT_CHARS]
         if _SESSION_FAULT_RE.search(message):
             raise RegonSessionError(f"session rejected by service: {message}")
         raise RegonProtocolError(f"SOAP fault: {message}")
@@ -100,7 +126,7 @@ def _result_text(raw: str, tag: str) -> str:
 
 @dataclass
 class RegonConfig:
-    api_key: str = TEST_KEY
+    api_key: str = field(default=TEST_KEY, repr=False)  # never in reprs/logs
     environment: str = "test"
     timeout: float = 30.0
 
@@ -126,16 +152,22 @@ class RegonConfig:
 class RegonClient:
     """Thread-safe client managing the BIR1 login session lifecycle."""
 
-    def __init__(self, config: Optional[RegonConfig] = None):
+    def __init__(self, config: Optional[RegonConfig] = None, *, trust_env: bool = True):
         self.config = config or RegonConfig()
         self._sid: Optional[str] = None
         self._sid_at: float = 0.0
         self._lock = threading.RLock()
-        self._http = httpx.Client(timeout=self.config.timeout)
+        # trust_env=False ignores proxy/CA settings from the environment.
+        self._http = httpx.Client(timeout=self.config.timeout, trust_env=trust_env)
 
     # ---- transport ---------------------------------------------------------
-    def _post(self, action: str, body: str, sid: Optional[str]) -> str:
+    def _post(
+        self, action: str, body: str, sid: Optional[str], timeout: Optional[float] = None
+    ) -> str:
+        budget = timeout if timeout is not None else self.config.timeout
         headers = {
+            # No compression: the size cap below must see the real byte count.
+            "Accept-Encoding": "identity",
             "Content-Type": (
                 f'application/soap+xml;charset=UTF-8;action="{NS_ACTION}/{action}"'
             )
@@ -143,20 +175,42 @@ class RegonClient:
         if sid:
             headers["sid"] = sid
         envelope = build_envelope(self.config.endpoint, action, body)
+        # The body is read in chunks so an oversized or endlessly trickling
+        # response is abandoned instead of filling memory or holding a worker.
+        deadline = time.monotonic() + 2 * budget
+        chunks: list[bytes] = []
+        size = 0
         try:
-            response = self._http.post(
-                self.config.endpoint, content=envelope.encode("utf-8"), headers=headers
-            )
-            response.raise_for_status()
+            with self._http.stream(
+                "POST",
+                self.config.endpoint,
+                content=envelope.encode("utf-8"),
+                headers=headers,
+                timeout=budget,
+            ) as response:
+                response.raise_for_status()
+                if response.headers.get("content-encoding", "identity").lower() != "identity":
+                    raise RegonProtocolError(f"{action} response used an unexpected encoding")
+                for chunk in response.iter_bytes():
+                    size += len(chunk)
+                    if size > _MAX_RESPONSE_BYTES:
+                        raise RegonProtocolError(
+                            f"{action} response exceeds the maximum allowed size"
+                        )
+                    if time.monotonic() > deadline:
+                        raise RegonTransportError(f"{action} response took too long")
+                    chunks.append(chunk)
+                encoding = response.encoding or "utf-8"
         except httpx.HTTPStatusError as exc:
             raise RegonTransportError(
                 f"{action} failed: HTTP {exc.response.status_code} from {self.config.endpoint}"
             ) from exc
         except httpx.HTTPError as exc:
             raise RegonTransportError(f"{action} request failed: {exc}") from exc
-        if len(response.content) > _MAX_RESPONSE_BYTES:
-            raise RegonProtocolError(f"{action} response exceeds the maximum allowed size")
-        return response.text
+        try:
+            return b"".join(chunks).decode(encoding, errors="replace")
+        except LookupError:  # an encoding name we do not know
+            return b"".join(chunks).decode("utf-8", errors="replace")
 
     # ---- session -----------------------------------------------------------
     def _wyloguj(self, sid: str) -> bool:
@@ -165,7 +219,7 @@ class RegonClient:
             f"{escape(sid)}"
             "</ns:pIdentyfikatorSesji></ns:Wyloguj>"
         )
-        raw = self._post("Wyloguj", body, sid=sid)
+        raw = self._post("Wyloguj", body, sid=sid, timeout=_LOGOUT_TIMEOUT)
         return _result_text(raw, "WylogujResult").strip().lower() == "true"
 
     def _logout_quiet(self, sid: str) -> None:
@@ -244,9 +298,12 @@ class RegonClient:
             if seq is None:
                 continue
             if len(seq) == 0:
-                raise ValueError(f"{name} must be a non-empty list")
+                raise ValueError("identifiers must be a non-empty list")
             if len(seq) > MAX_BATCH:
-                raise ValueError(f"at most {MAX_BATCH} identifiers per batch search ({name})")
+                raise ValueError(
+                    f"GUS BIR accepts at most {MAX_BATCH} identifiers per bulk search; "
+                    f"got {len(seq)}. Split the list into batches of {MAX_BATCH}."
+                )
             if any(not str(v).strip() for v in seq):
                 raise ValueError(f"{name} contains an empty identifier")
         params = _build_search_params(
@@ -275,6 +332,11 @@ class RegonClient:
             "DanePobierzPelnyRaport", body, "DanePobierzPelnyRaportResult"
         )
         return _parse.parse_report(inner)
+
+    def leaks_into(self, text: str) -> bool:
+        """True if ``text`` contains this client's key or current session id."""
+        secrets = [self.config.api_key, self._sid]
+        return any(s and s != TEST_KEY and s in text for s in secrets)
 
     # ---- lifecycle ---------------------------------------------------------
     def close(self) -> None:

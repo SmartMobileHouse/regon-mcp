@@ -35,3 +35,26 @@ def test_parse_report_snake_cases_tags():
     assert row["praw_regon9"] == "000331501"
     assert row["praw_nazwa"] == "PRZYKLADOWA SPOLKA AKCYJNA"
     assert row["praw_ad_siedz_kod_pocztowy"] == "00925"
+
+
+def test_dtd_is_refused():
+    import pytest
+
+    from regon_mcp.errors import RegonProtocolError
+    from regon_mcp.parse import parse_search_results
+
+    with pytest.raises(RegonProtocolError):
+        parse_search_results('<!DOCTYPE root [<!ENTITY a "b">]><root><dane><Nazwa>&a;</Nazwa></dane></root>')
+
+
+def test_row_count_and_field_length_are_bounded():
+    import pytest
+
+    from regon_mcp.errors import RegonProtocolError
+    from regon_mcp.parse import parse_search_results
+
+    long_name = "x" * 10_000
+    (row,) = parse_search_results(f"<root><dane><Nazwa>{long_name}</Nazwa></dane></root>")
+    assert len(row["name"]) == 2000
+    with pytest.raises(RegonProtocolError):
+        parse_search_results("<root>" + "<dane><Nip>1</Nip></dane>" * 2001 + "</root>")

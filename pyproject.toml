@@ -1,6 +1,6 @@
 [project]
 name = "regon-mcp"
-version = "0.2.3"
+version = "0.3.0"
 description = "Model Context Protocol server for the Polish GUS REGON business register (BIR1 API)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -23,8 +23,10 @@ classifiers = [
 ]
 dependencies = [
   # Cap the MCP SDK below the next major: the 1.x -> 2.x jump was breaking,
-  # so a future 3.x could be too. httpx is intentionally left unbounded.
-  "mcp>=2.0.0,<3",
+  # so a future 3.x could be too. 2.3 is the floor because error handling
+  # relies on it hiding the text of unexpected exceptions from callers.
+  # httpx is intentionally left unbounded.
+  "mcp>=2.3.0,<3",
   "httpx>=0.27",
   "defusedxml>=0.7",
 ]
@@ -36,13 +38,23 @@ Repository = "https://github.com/SmartMobileHouse/regon-mcp"
 Issues = "https://github.com/SmartMobileHouse/regon-mcp/issues"
 
 [project.scripts]
-regon-mcp = "regon_mcp.server:main"
+regon-mcp = "regon_mcp.cli:main"
+
+[tool.uv]
+# Floors for indirect dependencies with published security fixes, so the lock
+# can never drift back below them.
+constraint-dependencies = [
+  "certifi>=2026.10.19",
+  "opentelemetry-api>=1.45.2",
+  "pyjwt>=2.15.0",
+]
 
 [dependency-groups]
 dev = ["pytest>=8"]
 
 [build-system]
-requires = ["hatchling"]
+# Pinned so a release is always built by a known version of the build tool.
+requires = ["hatchling==1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]

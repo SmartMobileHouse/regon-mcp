@@ -108,6 +108,48 @@ During development, point it at a local checkout instead:
 - [x] Runs with zero setup on the public test key; live data with a free GUS `USER_KEY`
 - [x] Offline test suite, including an in-memory MCP tool-discovery smoke test
 - [x] Published on PyPI and the official MCP Registry
+- [x] Remote hosting over Streamable HTTP, with callers bringing their own GUS key
+
+## Example prompts
+
+- "Look up the company with NIP 526-104-08-28 and give me its registered address."
+- "Check these five NIPs and tell me which ones are no longer active: …"
+- "Get the full REGON report for KRS 0000028860, including its PKD activity codes."
+
+## Host it as a remote server
+
+The same program can serve MCP over Streamable HTTP, so claude.ai and other
+remote clients can connect to it by URL (needs regon-mcp 0.3 or later):
+
+```bash
+uvx "regon-mcp>=0.3" --transport streamable-http --host 127.0.0.1 --port 8000 --path /regon --public
+```
+
+Put it behind a reverse proxy that terminates HTTPS (for example
+`https://mcp.example.com/regon`). `--public` tells the server to answer
+requests for that public hostname; without it only `localhost` requests are
+answered, whatever address is bound. A `Dockerfile` and a Compose/Caddy
+example are in [`deploy/`](deploy/).
+
+**Callers bring their own key.** A caller sends their own GUS production
+`USER_KEY` in the `X-Regon-Api-Key` request header (in Claude: the
+request-header field when adding the connector). The server uses it for that
+one request only: it logs in to GUS, runs the lookup and logs out (best
+effort; GUS expires sessions itself after 60 minutes). The key is never written
+to disk, logged or cached, never appears in a response, and goes to GUS
+directly, ignoring any proxy configured in the server's environment. Lookups
+count against the caller's own GUS limits.
+
+**Callers without a key get the test database.** Over HTTP the server never
+uses its own `REGON_API_KEY`, so the operator's quota cannot be spent by
+strangers.
+
+**Built-in limits.** At most 8 lookups run at once and 5 a second across all
+callers, and 1 a second (bursts of 10) from one address; the rest are refused
+with a "try again" error. Behind your own reverse proxy add `--behind-proxy`,
+so callers are told apart by the address the proxy reports in
+`X-Forwarded-For`. Responses from GUS are capped in size and time. The server
+keeps no access log and does not log requests.
 
 ## Configuration
 
@@ -117,8 +159,28 @@ During development, point it at a local checkout instead:
 | `REGON_ENV` | `test` | `test` (anonymized data) or `prod` (live data). |
 | `REGON_TIMEOUT` | `30` | HTTP timeout in seconds. |
 
+These configure the stdio server. The HTTP transport is set up with
+command-line options only; see `regon-mcp --help`.
+
 Use `REGON_ENV=prod` only with a real `USER_KEY`; the test key works only
 against the test environment.
+
+## Troubleshooting
+
+All tools are read-only. When something goes wrong the tool returns an error
+that says what happened and what to do:
+
+| What you see | Cause | Fix |
+| --- | --- | --- |
+| `count: 0` with a `message` | No such entity, or you are on the test database. | Check the number; for live data set a production key and `REGON_ENV=prod`. |
+| "NIP … has an invalid checksum" (or REGON) | A mistyped identifier, caught before any request is sent. | Correct the number. |
+| "GUS rejected the API key" | Wrong key, or a key used against the wrong environment. | The test key needs `REGON_ENV=test`; a production key needs `prod`. |
+| "GUS rejected the USER_KEY sent in the X-Regon-Api-Key header" | The key you entered for the hosted server is wrong or not a production key. | Re-enter the key from GUS in the connector settings. |
+| "Could not reach the GUS REGON service" | GUS outage or maintenance, or no network. | Retry in a minute. |
+| HTTP 421 "Invalid Host header" | HTTP mode reached by a public hostname without `--public`. | Start the server with `--public`. |
+
+Still stuck? See [support](SECURITY.md). How data is handled:
+[privacy policy](PRIVACY.md).
 
 ## Development
 

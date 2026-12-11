@@ -1,0 +1,55 @@
+# Additions to the existing Caddyfile. One hostname for every MCP server, one
+# path each.
+
+# 1. Global options block: must be the first thing in the Caddyfile.
+#
+# Caddy writes an error entry, including the request headers, whenever a
+# proxied request fails (for example while the backend restarts). It redacts
+# Authorization and Cookie on its own, but not custom headers, so without this
+# a caller's GUS key would land in the log. IPs are truncated as well.
+{
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>headers>X-Regon-Api-Key delete
+				request>remote_ip ip_mask {
+					ipv4 24
+					ipv6 48
+				}
+				request>client_ip ip_mask {
+					ipv4 24
+					ipv6 48
+				}
+			}
+		}
+	}
+}
+
+# 2. Site block. No `log` directive on purpose: no access log is kept.
+mcp.example.com {
+	# Only what the server uses: POST to the exact path, small bodies.
+	@regon {
+		path /regon
+		method POST
+	}
+	handle @regon {
+		request_body {
+			max_size 64KB
+		}
+		reverse_proxy regon-mcp:8000 {
+			# Exactly the address Caddy saw, so a client cannot fake it. The
+			# server uses it only to limit how fast one caller may go.
+			header_up X-Forwarded-For {remote_host}
+		}
+	}
+	handle {
+		respond 404
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+}

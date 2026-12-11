@@ -161,25 +161,24 @@ def test_logout_calls_wyloguj():
 # ---- hostile upstream -------------------------------------------------------
 
 def test_parsing_stays_fast_on_pathological_responses():
-    """No pattern may backtrack across the body, whatever the upstream sends."""
+    """Malformed bodies are rejected quickly, however they are shaped."""
     import time
 
     from regon_mcp.client import _result_text
     from regon_mcp.errors import RegonError
 
+    open_env = '<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">'
     hostile = [
-        "<s:Envelope>" + "<ZalogujResult>" * 200_000 + "</s:Envelope>",
-        "<s:Envelope>" + "<ZalogujResult " * 200_000 + "</s:Envelope>",
+        open_env + "<ZalogujResult>" * 200_000 + "</s:Envelope>",
+        open_env + "<ZalogujResult " * 200_000 + "</s:Envelope>",
         "<Envelope " * 300_000,
-        "<s:Envelope>" + "<s:Text>" * 200_000 + "</s:Envelope>",
-        "<s:Envelope>" + "<s:Text " * 200_000 + "</s:Envelope>",
+        open_env + "<s:Text>" * 200_000 + "</s:Envelope>",
+        open_env + "<a>" * 200_000 + "</a>" * 200_000 + "</s:Envelope>",
     ]
     started = time.monotonic()
     for raw in hostile:
-        try:
+        with pytest.raises(RegonError):
             _result_text(raw, "ZalogujResult")
-        except RegonError:
-            pass
     assert time.monotonic() - started < 2
 
 
@@ -188,15 +187,34 @@ def test_parsing_stays_fast_on_pathological_responses():
     [
         ("<ZalogujResult>abc</ZalogujResult>", "abc"),
         ('<ZalogujResult xmlns="x">a&amp;b</ZalogujResult>', "a&b"),
+        ("<ZalogujResult><![CDATA[a<b]]></ZalogujResult>", "a<b"),
         ("<ZalogujResult/>", ""),
         ("<ZalogujResult />", ""),
         ("<ZalogujResultX>no</ZalogujResultX><ZalogujResult>yes</ZalogujResult>", "yes"),
+        # Text that merely looks like the tag is not mistaken for it.
+        ("<Note>&lt;ZalogujResult&gt;fake&lt;/ZalogujResult&gt;</Note><ZalogujResult>real</ZalogujResult>", "real"),
     ],
 )
 def test_result_text_extraction(body, expected):
     from regon_mcp.client import _result_text
 
-    assert _result_text(f"<s:Envelope>{body}</s:Envelope>", "ZalogujResult") == expected
+    assert _result_text(_mtom(body), "ZalogujResult") == expected
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "no envelope here",
+        '<s:Envelope xmlns:s="x"><unclosed></s:Envelope>',
+        '<!DOCTYPE x [<!ENTITY a "b">]><s:Envelope xmlns:s="x">&a;</s:Envelope>',
+        '<s:Envelope xmlns:s="x"><!DOCTYPE y><ZalogujResult>1</ZalogujResult></s:Envelope>',
+    ],
+)
+def test_malformed_envelope_is_a_protocol_error(raw):
+    from regon_mcp.client import _result_text
+
+    with pytest.raises(RegonProtocolError):
+        _result_text(raw, "ZalogujResult")
 
 
 def test_fault_text_is_capped():

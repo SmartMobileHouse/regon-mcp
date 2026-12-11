@@ -15,15 +15,16 @@ Session handling:
 
 from __future__ import annotations
 
-import html
 import re
 import threading
 import time
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
+from xml.etree.ElementTree import Element, ParseError
 from xml.sax.saxutils import escape
 
 import httpx
+from defusedxml.ElementTree import fromstring as _safe_fromstring
 
 from . import parse as _parse
 from .envelopes import NS_ACTION, build_envelope
@@ -66,13 +67,6 @@ _MAX_RESPONSE_BYTES = 16 * 1024 * 1024
 # Logging out is a courtesy to GUS; never let it hold a worker for long.
 _LOGOUT_TIMEOUT = 5.0
 
-# The response body comes from the network, so it is searched with patterns
-# and str.find calls that are linear in its size: none of them can backtrack
-# across the document, whatever it contains.
-_ENVELOPE_OPEN_RE = re.compile(r"<(?:\w{1,32}:)?Envelope\b")
-_ENVELOPE_CLOSE = "Envelope>"
-_FAULT_OPEN_RE = re.compile(r"<(?:\w{1,32}:)?Text\b")
-_FAULT_CLOSE_RE = re.compile(r"</(?:\w{1,32}:)?Text>")
 # Fault text that indicates the session (sid) was rejected/expired.
 _SESSION_FAULT_RE = re.compile(
     r"sesj|session|zaloguj|identyfikator|uwierzytelni|authentic", re.I
@@ -80,58 +74,50 @@ _SESSION_FAULT_RE = re.compile(
 # A fault message is shown to people; cap what an upstream can put in one.
 _MAX_FAULT_CHARS = 300
 
+# BIR1 answers with MTOM: the SOAP envelope sits inside a MIME multipart body.
+# These two only locate where the envelope starts and ends in that wrapper;
+# everything inside it is read by a real XML parser, never by pattern matching.
+_ENVELOPE_OPEN_RE = re.compile(r"<(?:\w{1,32}:)?Envelope\b")
+_ENVELOPE_CLOSE = "Envelope>"
 
-def _extract_envelope(raw: str) -> str:
+
+def _parse_envelope(raw: str) -> Element:
+    """Cut the SOAP envelope out of the MIME wrapper and parse it safely."""
     start = _ENVELOPE_OPEN_RE.search(raw)
     end = raw.rfind(_ENVELOPE_CLOSE)
     if not start or end < start.end():
         raise RegonProtocolError("no SOAP envelope found in the response")
-    return raw[start.start() : end + len(_ENVELOPE_CLOSE)]
+    document = raw[start.start() : end + len(_ENVELOPE_CLOSE)]
+    try:
+        # defusedxml: no DTDs, no entity expansion, no external references.
+        return _safe_fromstring(document, forbid_dtd=True)
+    except (ParseError, ValueError) as exc:
+        raise RegonProtocolError("the SOAP envelope in the response is not valid XML") from exc
 
 
-def _element_text(envelope: str, tag: str) -> Optional[str]:
-    """Text of the first ``<tag ...>...</tag>`` (``""`` if self-closing), else None."""
-    opening = f"<{tag}"
-    pos = envelope.find(opening)
-    while pos != -1:
-        after = envelope[pos + len(opening) : pos + len(opening) + 1]
-        if after and (after in ">/" or after.isspace()):
-            gt = envelope.find(">", pos)
-            if gt == -1:
-                return None
-            if envelope[gt - 1] == "/":
-                return ""
-            close = envelope.find(f"</{tag}>", gt)
-            return None if close == -1 else envelope[gt + 1 : close]
-        pos = envelope.find(opening, pos + 1)
+def _find(root: Element, name: str) -> Optional[Element]:
+    """First element called ``name``, whatever namespace it is in."""
+    for element in root.iter():
+        tag = element.tag
+        if isinstance(tag, str) and (tag == name or tag.endswith("}" + name)):
+            return element
     return None
 
 
-def _fault_text(envelope: str) -> Optional[str]:
-    start = _FAULT_OPEN_RE.search(envelope)
-    if not start:
-        return None
-    gt = envelope.find(">", start.end())
-    if gt == -1:
-        return None
-    close = _FAULT_CLOSE_RE.search(envelope, gt)
-    if not close:
-        return None
-    return envelope[gt + 1 : close.start()].strip()[:_MAX_FAULT_CHARS]
-
-
 def _result_text(raw: str, tag: str) -> str:
-    """Return the (unescaped) text of ``<tag>`` from a SOAP response body.
+    """Return the text of ``<tag>`` from a SOAP response body.
 
     Raises ``RegonSessionError`` for a session-related SOAP fault (recoverable by
     re-login) and ``RegonProtocolError`` for any other fault or missing element.
     """
-    envelope = _extract_envelope(raw)
-    text = _element_text(envelope, tag)
-    if text is not None:
-        return html.unescape(text)
-    message = _fault_text(envelope)
-    if message is not None:
+    envelope = _parse_envelope(raw)
+    result = _find(envelope, tag)
+    if result is not None:
+        return result.text or ""
+    fault = _find(envelope, "Fault")
+    reason = _find(fault, "Text") if fault is not None else None
+    if reason is not None:
+        message = (reason.text or "").strip()[:_MAX_FAULT_CHARS]
         if _SESSION_FAULT_RE.search(message):
             raise RegonSessionError(f"session rejected by service: {message}")
         raise RegonProtocolError(f"SOAP fault: {message}")

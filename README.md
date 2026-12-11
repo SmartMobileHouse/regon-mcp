@@ -140,16 +140,15 @@ to disk, logged or cached, never appears in a response, and goes to GUS
 directly, ignoring any proxy configured in the server's environment. Lookups
 count against the caller's own GUS limits.
 
-**Callers without a key get the test database.** Over HTTP the server ignores
-its own `REGON_API_KEY` unless you start it with `--shared-key`, so your quota
-is never spent by strangers. Use `--shared-key` only on a private network or
-behind your own rate limiting: it lets every caller without a key use yours.
+**Callers without a key get the test database.** Over HTTP the server never
+uses its own `REGON_API_KEY`, so the operator's quota cannot be spent by
+strangers.
 
 **Built-in limits.** At most 8 lookups run at once and 5 a second across all
-callers, and 1 a second (bursts of 10) from one address (`--max-concurrency`,
-`--rate-limit`, `--per-caller-rate`); the rest are refused with a "try again"
-error. Behind your own reverse proxy add `--behind-proxy`, so callers are told
-apart by the address the proxy reports in `X-Forwarded-For`. Responses from GUS are capped in size and time. The server
+callers, and 1 a second (bursts of 10) from one address; the rest are refused
+with a "try again" error. Behind your own reverse proxy add `--behind-proxy`,
+so callers are told apart by the address the proxy reports in
+`X-Forwarded-For`. Responses from GUS are capped in size and time. The server
 keeps no access log and does not log requests.
 
 ## Configuration
@@ -159,14 +158,9 @@ keeps no access log and does not log requests.
 | `REGON_API_KEY` | public test key | Your GUS BIR `USER_KEY`. |
 | `REGON_ENV` | `test` | `test` (anonymized data) or `prod` (live data). |
 | `REGON_TIMEOUT` | `30` | HTTP timeout in seconds. |
-| `REGON_TRANSPORT` | `stdio` | `stdio` or `streamable-http` (same as `--transport`). |
-| `REGON_HOST` / `REGON_PORT` | `127.0.0.1` / `8000` | Bind address for the HTTP transport. |
-| `REGON_PATH` | `/mcp` | URL path of the HTTP endpoint (same as `--path`), e.g. `/regon`. |
-| `REGON_SHARED_KEY` | unset | HTTP only: `1` lets callers without their own key use `REGON_API_KEY` (same as `--shared-key`). |
-| `REGON_MAX_CONCURRENCY` / `REGON_RATE_LIMIT` | `8` / `5` | HTTP only: lookups at once, and per second, across all callers. |
-| `REGON_PER_CALLER_RATE` | `1` | HTTP only: lookups per second from one address. |
-| `REGON_BEHIND_PROXY` | unset | HTTP only: `1` to read the caller's address from `X-Forwarded-For` (same as `--behind-proxy`). |
-| `REGON_PUBLIC` | unset | HTTP only: `1` to accept any `Host`/`Origin` (same as `--public`). |
+
+These configure the stdio server. The HTTP transport is set up with
+command-line options only; see `regon-mcp --help`.
 
 Use `REGON_ENV=prod` only with a real `USER_KEY`; the test key works only
 against the test environment.

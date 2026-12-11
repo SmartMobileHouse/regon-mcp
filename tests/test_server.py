@@ -6,7 +6,8 @@ import pytest
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from regon_mcp import server
+from regon_mcp import cli, server
+from regon_mcp.errors import RegonAuthError, RegonProtocolError, RegonTransportError
 
 EXPECTED_TOOLS = [
     "get_full_report",
@@ -66,13 +67,13 @@ class _FailingClient:
 @pytest.mark.parametrize(
     "exc, expected",
     [
-        (server.RegonTransportError("Zaloguj request failed: timeout"), "retry in a minute"),
-        (server.RegonAuthError("login failed"), "REGON_API_KEY"),
-        (server.RegonProtocolError("SOAP fault: boom"), "issues"),
+        (RegonTransportError("Zaloguj request failed: timeout"), "retry in a minute"),
+        (RegonAuthError("login failed"), "REGON_API_KEY"),
+        (RegonProtocolError("SOAP fault: boom"), "issues"),
     ],
 )
 def test_upstream_errors_say_what_to_do(monkeypatch, exc, expected):
-    monkeypatch.setattr(server, "_get_client", lambda: _FailingClient(exc))
+    monkeypatch.setattr(server, "active_client", lambda: _FailingClient(exc))
     with pytest.raises(ToolError) as info:
         server.search_by_nip("5261040828")
     message = str(info.value)
@@ -86,7 +87,7 @@ class _EmptyClient:
 
 
 def test_empty_result_explains_itself(monkeypatch):
-    monkeypatch.setattr(server, "_get_client", lambda: _EmptyClient())
+    monkeypatch.setattr(server, "active_client", lambda: _EmptyClient())
     out = server.search_by_nip("5261040828")
     assert out["count"] == 0
     assert "No matching entity" in out["message"]
@@ -118,23 +119,27 @@ def test_blank_caller_key_is_an_error_not_a_fallback():
         server.search_by_nip("5261040828", ctx=_Ctx({"x-regon-api-key": "   "}))
 
 
-def test_stray_http_env_does_not_break_stdio(monkeypatch):
-    monkeypatch.setenv("REGON_PORT", "nonnumeric")
-    assert server._parse_args([]).transport == "stdio"
-    with pytest.raises(SystemExit):
-        server._parse_args(["--transport", "streamable-http"])
-
-
 @pytest.mark.parametrize(
     "argv",
     [["--transport", "bogus"], ["--transport", "streamable-http", "--path", "regon"]],
 )
 def test_bad_cli_values_are_rejected(argv):
     with pytest.raises(SystemExit):
-        server._parse_args(argv)
+        cli.parse_args(argv)
 
 
-def test_invalid_transport_env_is_rejected(monkeypatch):
-    monkeypatch.setenv("REGON_TRANSPORT", "http")
-    with pytest.raises(SystemExit):
-        server._parse_args([])
+def test_stdio_is_the_default_and_ignores_http_options():
+    args = cli.parse_args([])
+    assert args.transport == "stdio"
+    assert (args.host, args.port, args.path) == ("127.0.0.1", 8000, "/mcp")
+
+
+@pytest.mark.parametrize("id_type", ["regon9", "REGON9"])
+def test_bulk_checks_regon_length_for_the_chosen_type(id_type):
+    with pytest.raises(ToolError, match="9-digit"):
+        server.search_bulk(["12345678512347"], id_type)
+
+
+def test_bulk_rejects_unknown_id_type():
+    with pytest.raises(ToolError, match="nip, krs, regon9, regon14"):
+        server.search_bulk(["5261040828"], "pesel")

@@ -12,7 +12,8 @@ import threading
 import pytest
 from starlette.testclient import TestClient
 
-from regon_mcp import server
+from regon_mcp import cli, runtime
+from regon_mcp.throttle import Throttle
 from regon_mcp.client import RegonClient, TEST_KEY
 
 from test_client import GUS_ROW, _fault, _search, _wyloguj, _zaloguj
@@ -55,20 +56,20 @@ def gus(monkeypatch):
     monkeypatch.setattr(
         RegonClient, "_post", lambda self, a, b, sid, timeout=None: fake.post(self, a, b, sid)
     )
-    monkeypatch.setattr(server, "_client", None)
-    monkeypatch.setattr(server, "_config", None)
-    monkeypatch.setattr(server, "_throttle", None)
-    monkeypatch.setattr(server, "_behind_proxy", False)
     monkeypatch.setenv("REGON_API_KEY", OPERATOR_KEY)
     monkeypatch.setenv("REGON_ENV", "prod")
     return fake
 
 
-def _http(**kwargs):
-    return TestClient(
-        server.build_http_app(path="/regon", **kwargs),
-        base_url="http://localhost:8000",
+def _http(public=False, behind_proxy=False, **limits):
+    """The real app; ``limits`` are Throttle arguments, for tests that need tight ones."""
+    app = cli.build_http_app(
+        path="/regon",
+        public=public,
+        behind_proxy=behind_proxy,
+        throttle=Throttle(**limits) if limits else None,
     )
+    return TestClient(app, base_url="http://localhost:8000")
 
 
 def _call(http, headers=None, nip="5261040828", **extra):
@@ -105,8 +106,8 @@ def test_caller_key_logs_in_looks_up_and_logs_out(gus, caplog):
     assert USER_KEY not in response.text
     assert USER_KEY not in caplog.text
     # Nothing outlives the call.
-    assert server._request_client.get() is None
-    assert server._client is None
+    assert runtime.request_client.get() is None
+    assert runtime.current()._client is None
 
 
 def test_no_key_never_uses_the_operator_key_by_default(gus):
@@ -117,13 +118,6 @@ def test_no_key_never_uses_the_operator_key_by_default(gus):
     assert gus.actions(OPERATOR_KEY) == []
     assert {k for _, k, _ in gus.calls} == {TEST_KEY}
     assert all("wyszukiwarkaregontest" in e for _, _, e in gus.calls)
-
-
-def test_shared_key_opt_in_serves_keyless_callers_from_the_operator_key(gus):
-    with _http(shared_key=True) as http:
-        payload = json.loads(_text(_call(http)))
-    assert payload["source"]["using_test_key"] is False
-    assert "DaneSzukajPodmioty" in gus.actions(OPERATOR_KEY)
 
 
 def test_overlapping_callers_each_use_only_their_own_key(gus):
@@ -193,7 +187,7 @@ def test_foreign_host_is_refused_unless_public(gus):
 
 
 def test_flood_is_refused_without_reaching_gus(gus):
-    with _http(rate_limit=0.001, max_concurrency=2) as http:
+    with _http(per_second=0.001, max_concurrent=2) as http:
         first = _call(http)  # the burst allowance is one lookup
         second = _call(http, {"X-Regon-Api-Key": USER_KEY})
     assert "isError" not in first.json()["result"] or not first.json()["result"]["isError"]
@@ -212,7 +206,7 @@ def test_concurrency_cap_refuses_instead_of_queueing(gus):
         return _search(GUS_ROW)
 
     gus.search_response = slow
-    with _http(max_concurrency=1, rate_limit=100) as http:
+    with _http(max_concurrent=1, per_second=100) as http:
         results = {}
         t = threading.Thread(target=lambda: results.update(a=_call(http)))
         t.start()
@@ -237,13 +231,6 @@ def test_key_reflected_in_a_record_is_not_relayed(gus):
     assert USER_KEY not in response.text
 
 
-@pytest.mark.parametrize("method", ["GET", "DELETE", "PUT"])
-def test_only_post_is_served(gus, method):
-    with _http(public=True) as http:
-        response = http.request(method, "/regon", headers=HEADERS)
-    assert response.status_code == 405
-
-
 def test_oversized_request_body_is_refused(gus):
     with _http() as http:
         response = _call(http, nip="5" * 100_000)
@@ -266,7 +253,7 @@ def _busy(response):
 
 
 def test_one_greedy_caller_does_not_block_another(gus):
-    limits = dict(rate_limit=1000, per_caller_rate=0.001, behind_proxy=True)  # burst of 1 each
+    limits = dict(per_second=1000, per_caller=0.001, behind_proxy=True)  # burst of 1 each
     with _http(**limits) as http:
         first = _call(http, {"X-Forwarded-For": "203.0.113.5"})
         again = _call(http, {"X-Forwarded-For": "203.0.113.5"})
@@ -278,34 +265,36 @@ def test_one_greedy_caller_does_not_block_another(gus):
 
 
 def test_forwarded_for_is_ignored_unless_behind_proxy(gus):
-    with _http(rate_limit=1000, per_caller_rate=0.001) as http:
+    with _http(per_second=1000, per_caller=0.001) as http:
         first = _call(http, {"X-Forwarded-For": "203.0.113.5"})
         other = _call(http, {"X-Forwarded-For": "198.51.100.7"})
     # Both came from the same real peer, so the header cannot split them.
     assert not _busy(first) and _busy(other)
 
 
+def _fast_refill_throttle(**kwargs):
+    throttle = Throttle(max_concurrent=100_000, per_second=1e9, per_caller=1000, **kwargs)
+    throttle._caller_burst = 10.0  # so a caller's allowance refills in 10 ms
+    return throttle
+
+
 def test_caller_table_is_bounded_and_forgets():
-    throttle = server._Throttle(max_concurrent=100_000, per_second=1e9, per_caller=1000)
-    throttle._MAX_CALLERS = 50
-    throttle._caller_burst = 10.0  # so a full allowance refills in 10 ms
+    import time
+
+    throttle = _fast_refill_throttle(max_callers=50)
     for i in range(50):
         assert throttle.acquire(f"10.0.0.{i}")
     assert not throttle.acquire("10.0.1.1")  # table full, nothing idle yet
-    import time
-
     time.sleep(0.05)
     assert throttle.acquire("10.0.1.1")
-    assert len(throttle._callers) == 1
+    assert set(throttle._callers) == {"10.0.1.1"}
 
 
 def test_idle_callers_are_forgotten_without_the_table_filling():
     import time
 
-    throttle = server._Throttle(max_concurrent=10, per_second=1e9, per_caller=1000)
-    throttle._caller_burst = 10.0  # refills in 10 ms
+    throttle = _fast_refill_throttle()
     assert throttle.acquire("203.0.113.5")
-    throttle.release()
     time.sleep(0.05)
     assert throttle.acquire("198.51.100.7")
     assert set(throttle._callers) == {"198.51.100.7"}

@@ -298,9 +298,12 @@ class RegonClient:
             if seq is None:
                 continue
             if len(seq) == 0:
-                raise ValueError(f"{name} must be a non-empty list")
+                raise ValueError("identifiers must be a non-empty list")
             if len(seq) > MAX_BATCH:
-                raise ValueError(f"at most {MAX_BATCH} identifiers per batch search ({name})")
+                raise ValueError(
+                    f"GUS BIR accepts at most {MAX_BATCH} identifiers per bulk search; "
+                    f"got {len(seq)}. Split the list into batches of {MAX_BATCH}."
+                )
             if any(not str(v).strip() for v in seq):
                 raise ValueError(f"{name} contains an empty identifier")
         params = _build_search_params(

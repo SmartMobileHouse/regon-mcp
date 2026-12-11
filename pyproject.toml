@@ -38,7 +38,7 @@ Repository = "https://github.com/SmartMobileHouse/regon-mcp"
 Issues = "https://github.com/SmartMobileHouse/regon-mcp/issues"
 
 [project.scripts]
-regon-mcp = "regon_mcp.server:main"
+regon-mcp = "regon_mcp.cli:main"
 
 [tool.uv]
 # Floors for indirect dependencies with published security fixes, so the lock

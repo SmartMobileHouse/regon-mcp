@@ -20,14 +20,16 @@ from .client import RegonClient, RegonConfig, TEST_KEY
 from .errors import RegonAuthError, RegonError, RegonProtocolError, RegonTransportError
 
 # HTTP header in which a caller may send their own GUS production USER_KEY.
-USER_KEY_HEADER = "x-regon-api-key"
+# A standard name on purpose: Claude only lets users add request headers with
+# well-known authentication names (authorization, x-api-key, x-auth-token).
+USER_KEY_HEADER = "x-api-key"
 
 _BUSY = (
     "Too many lookups right now, from you or from everyone together. "
     "Wait a few seconds and try again."
 )
 _CALLER_KEY_REJECTED = (
-    "GUS rejected the USER_KEY sent in the X-Regon-Api-Key header, so no lookup "
+    "GUS rejected the USER_KEY sent in the X-Api-Key header, so no lookup "
     "was made. Check the key in the connector settings; it must be a production "
     "key issued by GUS (regon_bir@stat.gov.pl)."
 )
@@ -72,14 +74,14 @@ def _user_key(ctx: Optional[Context]) -> Optional[str]:
     getlist = getattr(headers, "getlist", None)
     if getlist is not None and len(getlist(USER_KEY_HEADER)) > 1:
         raise ValueError(
-            "The request carries more than one X-Regon-Api-Key header; send exactly one."
+            "The request carries more than one X-Api-Key header; send exactly one."
         )
     key = (headers.get(USER_KEY_HEADER) or "").strip()
     # A header that is present but blank or malformed is an error, never a
     # silent fall back to the server's own key.
     if not key or len(key) > 64 or not (key.isascii() and key.isalnum()):
         raise ValueError(
-            "The X-Regon-Api-Key header does not hold a GUS USER_KEY (letters "
+            "The X-Api-Key header does not hold a GUS USER_KEY (letters "
             "and digits only). Check the key in the connector settings, or "
             "remove the header."
         )

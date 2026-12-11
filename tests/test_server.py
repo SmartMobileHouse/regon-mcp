@@ -105,7 +105,7 @@ class _Ctx:
 
 def test_malformed_caller_key_is_rejected_without_echo():
     with pytest.raises(ToolError) as info:
-        server.search_by_nip("5261040828", ctx=_Ctx({"x-regon-api-key": "not a key!"}))
+        server.search_by_nip("5261040828", ctx=_Ctx({"x-api-key": "not a key!"}))
     assert "not a key!" not in str(info.value)
 
 
@@ -115,8 +115,8 @@ def test_context_is_not_exposed_as_a_tool_argument():
 
 
 def test_blank_caller_key_is_an_error_not_a_fallback():
-    with pytest.raises(ToolError, match="X-Regon-Api-Key"):
-        server.search_by_nip("5261040828", ctx=_Ctx({"x-regon-api-key": "   "}))
+    with pytest.raises(ToolError, match="X-Api-Key"):
+        server.search_by_nip("5261040828", ctx=_Ctx({"x-api-key": "   "}))
 
 
 @pytest.mark.parametrize(

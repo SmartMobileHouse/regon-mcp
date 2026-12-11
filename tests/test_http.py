@@ -94,7 +94,7 @@ def _text(response):
 def test_caller_key_logs_in_looks_up_and_logs_out(gus, caplog):
     caplog.set_level(logging.DEBUG)
     with _http() as http:
-        response = _call(http, {"X-Regon-Api-Key": USER_KEY})
+        response = _call(http, {"X-Api-Key": USER_KEY})
     payload = json.loads(_text(response))
     assert payload["count"] == 1
     assert payload["source"]["environment"] == "prod"
@@ -128,8 +128,8 @@ def test_overlapping_callers_each_use_only_their_own_key(gus):
             results[name] = _call(http, headers)
 
         threads = [
-            threading.Thread(target=run, args=("a", {"X-Regon-Api-Key": USER_KEY})),
-            threading.Thread(target=run, args=("b", {"X-Regon-Api-Key": OTHER_KEY})),
+            threading.Thread(target=run, args=("a", {"X-Api-Key": USER_KEY})),
+            threading.Thread(target=run, args=("b", {"X-Api-Key": OTHER_KEY})),
             threading.Thread(target=run, args=("none", None)),
         ]
         for t in threads:
@@ -146,7 +146,7 @@ def test_upstream_fault_echoing_the_key_does_not_reach_the_caller(gus, caplog):
     caplog.set_level(logging.DEBUG)
     gus.search_response = lambda key: _fault(f"blad wewnetrzny dla klucza {key}")
     with _http() as http:
-        response = _call(http, {"X-Regon-Api-Key": USER_KEY})
+        response = _call(http, {"X-Api-Key": USER_KEY})
     result = response.json()["result"]
     assert result["isError"] is True
     assert "could not read" in _text(response)
@@ -157,13 +157,13 @@ def test_upstream_fault_echoing_the_key_does_not_reach_the_caller(gus, caplog):
 
 def test_blank_or_duplicate_key_header_is_refused(gus):
     with _http() as http:
-        blank = _call(http, {"X-Regon-Api-Key": " "})
+        blank = _call(http, {"X-Api-Key": " "})
         duplicate = http.post(
             "/regon",
             headers=[
                 ("Accept", HEADERS["Accept"]),
-                ("X-Regon-Api-Key", USER_KEY),
-                ("X-Regon-Api-Key", OTHER_KEY),
+                ("X-Api-Key", USER_KEY),
+                ("X-Api-Key", OTHER_KEY),
             ],
             json={
                 "jsonrpc": "2.0",
@@ -174,7 +174,7 @@ def test_blank_or_duplicate_key_header_is_refused(gus):
         )
     for response in (blank, duplicate):
         assert response.json()["result"]["isError"] is True
-        assert "X-Regon-Api-Key" in _text(response)
+        assert "X-Api-Key" in _text(response)
     assert gus.calls == []  # nothing was sent to GUS on anyone's key
 
 
@@ -189,7 +189,7 @@ def test_foreign_host_is_refused_unless_public(gus):
 def test_flood_is_refused_without_reaching_gus(gus):
     with _http(per_second=0.001, max_concurrent=2) as http:
         first = _call(http)  # the burst allowance is one lookup
-        second = _call(http, {"X-Regon-Api-Key": USER_KEY})
+        second = _call(http, {"X-Api-Key": USER_KEY})
     assert "isError" not in first.json()["result"] or not first.json()["result"]["isError"]
     assert second.json()["result"]["isError"] is True
     assert "Too many lookups" in _text(second)
@@ -226,7 +226,7 @@ def test_key_reflected_in_a_record_is_not_relayed(gus):
         f"&lt;root&gt;&lt;dane&gt;&lt;Nazwa&gt;FIRMA {key}&lt;/Nazwa&gt;&lt;/dane&gt;&lt;/root&gt;"
     )
     with _http() as http:
-        response = _call(http, {"X-Regon-Api-Key": USER_KEY})
+        response = _call(http, {"X-Api-Key": USER_KEY})
     assert response.json()["result"]["isError"] is True
     assert USER_KEY not in response.text
 

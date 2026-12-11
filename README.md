@@ -132,7 +132,7 @@ answered, whatever address is bound. A `Dockerfile` and a Compose/Caddy
 example are in [`deploy/`](deploy/).
 
 **Callers bring their own key.** A caller sends their own GUS production
-`USER_KEY` in the `X-Regon-Api-Key` request header (in Claude: the
+`USER_KEY` in the `X-Api-Key` request header (in Claude: the
 request-header field when adding the connector). The server uses it for that
 one request only: it logs in to GUS, runs the lookup and logs out (best
 effort; GUS expires sessions itself after 60 minutes). The key is never written
@@ -175,7 +175,7 @@ that says what happened and what to do:
 | `count: 0` with a `message` | No such entity, or you are on the test database. | Check the number; for live data set a production key and `REGON_ENV=prod`. |
 | "NIP … has an invalid checksum" (or REGON) | A mistyped identifier, caught before any request is sent. | Correct the number. |
 | "GUS rejected the API key" | Wrong key, or a key used against the wrong environment. | The test key needs `REGON_ENV=test`; a production key needs `prod`. |
-| "GUS rejected the USER_KEY sent in the X-Regon-Api-Key header" | The key you entered for the hosted server is wrong or not a production key. | Re-enter the key from GUS in the connector settings. |
+| "GUS rejected the USER_KEY sent in the X-Api-Key header" | The key you entered for the hosted server is wrong or not a production key. | Re-enter the key from GUS in the connector settings. |
 | "Could not reach the GUS REGON service" | GUS outage or maintenance, or no network. | Retry in a minute. |
 | HTTP 421 "Invalid Host header" | HTTP mode reached by a public hostname without `--public`. | Start the server with `--public`. |
 

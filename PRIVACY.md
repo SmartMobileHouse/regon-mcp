@@ -43,7 +43,7 @@ the record is returned to your assistant. That is the only use.
   the hosted server that is our server's address, not yours. GUS handles it
   under its own terms: <https://api.stat.gov.pl/Home/RegonApi>.
 
-## Server logs (hosted server only)
+## Server logs and rate limiting (hosted server only)
 
 The hosted server keeps no access logs: it does not record your IP address,
 the identifiers you look up or your GUS key. Technical messages from the
@@ -52,6 +52,10 @@ logged to keep the service running; they contain none of these. If a request
 fails because the service is unavailable, the web server records an error
 entry with the time and a shortened IP address (its last part removed), never
 your GUS key or what you looked up.
+
+To stop one caller from crowding out the others, the server holds the IP
+address of recent callers in memory for a short time, normally under half a
+minute after their last request. It is never written to disk.
 
 ## Personal data in the register
 

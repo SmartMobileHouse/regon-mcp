@@ -19,4 +19,4 @@ USER 10001
 EXPOSE 8000
 # REGON_API_KEY is deliberately not set: callers send their own GUS key in the
 # X-Regon-Api-Key header, and requests without one get the GUS test database.
-CMD ["regon-mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8000", "--path", "/regon", "--public"]
+CMD ["regon-mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8000", "--path", "/regon", "--public", "--behind-proxy"]

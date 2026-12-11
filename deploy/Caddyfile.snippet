@@ -38,8 +38,9 @@ mcp.smartmobilehouse.com {
 			max_size 64KB
 		}
 		reverse_proxy regon-mcp:8000 {
-			# Do not forward where the request came from.
-			header_up -X-Forwarded-For
+			# Exactly the address Caddy saw, so a client cannot fake it. The
+			# server uses it only to limit how fast one caller may go.
+			header_up X-Forwarded-For {remote_host}
 		}
 	}
 	handle {

@@ -46,10 +46,10 @@ container; Caddy terminates HTTPS and forwards `POST /regon` to it.
 - The container is read-only, unprivileged and capped in memory, CPU and
   process count. The image is built from `uv.lock` on base images pinned by
   digest.
-- The server refuses more than 8 lookups at once and 5 a second in total. It
-  does not limit per caller: stock Caddy has no rate limiter, so one abusive
-  client can use up that allowance for everyone until it stops. If that
-  happens, block the address at the firewall or build Caddy with the
-  `caddy-ratelimit` plugin.
+- The server refuses more than 8 lookups at once and 5 a second in total, and
+  more than 1 a second (bursts of 10) from one address. This is built into
+  regon-mcp, so it applies to this path only and Caddy needs no plugin. It
+  relies on the `X-Forwarded-For` line in the snippet and on the container
+  being reachable only through Caddy.
 - To update, rebuild from a newer tag. Re-pin the base image digests in the
   `Dockerfile` from time to time to pick up operating-system fixes.

@@ -58,6 +58,7 @@ def gus(monkeypatch):
     monkeypatch.setattr(server, "_client", None)
     monkeypatch.setattr(server, "_config", None)
     monkeypatch.setattr(server, "_throttle", None)
+    monkeypatch.setattr(server, "_behind_proxy", False)
     monkeypatch.setenv("REGON_API_KEY", OPERATOR_KEY)
     monkeypatch.setenv("REGON_ENV", "prod")
     return fake
@@ -197,7 +198,7 @@ def test_flood_is_refused_without_reaching_gus(gus):
         second = _call(http, {"X-Regon-Api-Key": USER_KEY})
     assert "isError" not in first.json()["result"] or not first.json()["result"]["isError"]
     assert second.json()["result"]["isError"] is True
-    assert "too many lookups" in _text(second)
+    assert "Too many lookups" in _text(second)
     assert gus.actions(USER_KEY) == []
 
 
@@ -220,7 +221,7 @@ def test_concurrency_cap_refuses_instead_of_queueing(gus):
         release.set()
         t.join()
         after = _call(http)
-    assert "too many lookups" in _text(busy)
+    assert "Too many lookups" in _text(busy)
     assert json.loads(_text(results["a"]))["count"] == 1
     assert json.loads(_text(after))["count"] == 1  # the slot was given back
 
@@ -258,3 +259,53 @@ def test_listen_stream_is_not_offered(gus):
             json={"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen", "params": {}},
         )
     assert "error" in response.json()
+
+
+def _busy(response):
+    return response.json()["result"].get("isError") and "Too many lookups" in _text(response)
+
+
+def test_one_greedy_caller_does_not_block_another(gus):
+    limits = dict(rate_limit=1000, per_caller_rate=0.001, behind_proxy=True)  # burst of 1 each
+    with _http(**limits) as http:
+        first = _call(http, {"X-Forwarded-For": "203.0.113.5"})
+        again = _call(http, {"X-Forwarded-For": "203.0.113.5"})
+        other = _call(http, {"X-Forwarded-For": "198.51.100.7"})
+        # A faked earlier entry does not buy a fresh allowance: the last one counts.
+        faked = _call(http, {"X-Forwarded-For": "10.9.9.9, 203.0.113.5"})
+    assert not _busy(first) and not _busy(other)
+    assert _busy(again) and _busy(faked)
+
+
+def test_forwarded_for_is_ignored_unless_behind_proxy(gus):
+    with _http(rate_limit=1000, per_caller_rate=0.001) as http:
+        first = _call(http, {"X-Forwarded-For": "203.0.113.5"})
+        other = _call(http, {"X-Forwarded-For": "198.51.100.7"})
+    # Both came from the same real peer, so the header cannot split them.
+    assert not _busy(first) and _busy(other)
+
+
+def test_caller_table_is_bounded_and_forgets():
+    throttle = server._Throttle(max_concurrent=100_000, per_second=1e9, per_caller=1000)
+    throttle._MAX_CALLERS = 50
+    throttle._caller_burst = 10.0  # so a full allowance refills in 10 ms
+    for i in range(50):
+        assert throttle.acquire(f"10.0.0.{i}")
+    assert not throttle.acquire("10.0.1.1")  # table full, nothing idle yet
+    import time
+
+    time.sleep(0.05)
+    assert throttle.acquire("10.0.1.1")
+    assert len(throttle._callers) == 1
+
+
+def test_idle_callers_are_forgotten_without_the_table_filling():
+    import time
+
+    throttle = server._Throttle(max_concurrent=10, per_second=1e9, per_caller=1000)
+    throttle._caller_burst = 10.0  # refills in 10 ms
+    assert throttle.acquire("203.0.113.5")
+    throttle.release()
+    time.sleep(0.05)
+    assert throttle.acquire("198.51.100.7")
+    assert set(throttle._callers) == {"198.51.100.7"}

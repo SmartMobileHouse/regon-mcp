@@ -74,35 +74,88 @@ _request_client: contextvars.ContextVar[Optional[RegonClient]] = contextvars.Con
 
 
 class _Throttle:
-    """Server-wide cap on lookups: N at a time, R per second on average.
+    """Cap on lookups: N at a time and R per second in total, C per caller.
 
     A public server has no sign-in, so without a cap a flood of requests would
-    occupy every worker thread and hammer GUS from the operator's address.
-    Excess calls are refused at once rather than queued.
+    occupy every worker thread and hammer GUS from the operator's address, and
+    one greedy client could use up the allowance of everyone else. Excess
+    calls are refused at once rather than queued.
+
+    Callers are told apart by network address. Addresses are held in memory
+    only, and only while that caller's allowance is below full (seconds).
     """
 
-    def __init__(self, max_concurrent: int, per_second: float):
+    _MAX_CALLERS = 10_000
+
+    def __init__(self, max_concurrent: int, per_second: float, per_caller: float):
         self._slots = threading.BoundedSemaphore(max_concurrent)
         self._rate = per_second
         self._burst = max(1.0, 4 * per_second)
         self._tokens = self._burst
         self._stamp = time.monotonic()
+        self._caller_rate = per_caller
+        self._caller_burst = max(1.0, 10 * per_caller)
+        self._callers: dict[str, tuple[float, float]] = {}  # address -> (tokens, stamp)
+        self._swept = self._stamp
         self._lock = threading.Lock()
 
-    def acquire(self) -> bool:
+    def _forget_idle(self, now: float) -> None:
+        refill = self._caller_burst / self._caller_rate
+        self._swept = now
+        self._callers = {
+            who: state for who, state in self._callers.items() if now - state[1] < refill
+        }
+
+    def acquire(self, caller: Optional[str] = None) -> bool:
         with self._lock:
             now = time.monotonic()
             self._tokens = min(self._burst, self._tokens + (now - self._stamp) * self._rate)
             self._stamp = now
-            if self._tokens < 1:
-                return False
-            if not self._slots.acquire(blocking=False):
+            mine = self._caller_burst
+            if caller is not None:
+                # Addresses are dropped once their allowance has refilled, so
+                # none is remembered for longer than about twice that time.
+                full = len(self._callers) >= self._MAX_CALLERS
+                if full or now - self._swept > self._caller_burst / self._caller_rate:
+                    self._forget_idle(now)
+                    if len(self._callers) >= self._MAX_CALLERS:
+                        return False  # too many distinct callers to track: shed load
+                tokens, stamp = self._callers.get(caller, (self._caller_burst, now))
+                mine = min(self._caller_burst, tokens + (now - stamp) * self._caller_rate)
+                if mine < 1:
+                    self._callers[caller] = (mine, now)
+                    return False
+            if self._tokens < 1 or not self._slots.acquire(blocking=False):
                 return False
             self._tokens -= 1
+            if caller is not None:
+                self._callers[caller] = (mine - 1, now)
             return True
 
     def release(self) -> None:
         self._slots.release()
+
+
+# True when a reverse proxy we trust sets X-Forwarded-For (see --behind-proxy).
+_behind_proxy = False
+
+
+def _caller_address(ctx: Optional[Context]) -> Optional[str]:
+    """Network address of the caller, for per-caller throttling only."""
+    if ctx is None:
+        return None
+    try:
+        if _behind_proxy:
+            # The proxy appends the address it saw, so only the last entry is
+            # trustworthy; anything before it is whatever the client sent.
+            forwarded = (ctx.headers or {}).get("x-forwarded-for", "")
+            last = forwarded.rsplit(",", 1)[-1].strip()
+            if last:
+                return last[:64]
+        client = getattr(ctx.request_context.request, "client", None)
+        return getattr(client, "host", None)
+    except (ValueError, AttributeError):  # not inside an HTTP request
+        return None
 
 
 # Set only when serving HTTP; stdio serves one local user and is not throttled.
@@ -165,10 +218,10 @@ def _explain_errors(fn: _F) -> _F:
         client = token = None
         by_user = False
         throttle = _throttle
-        if throttle is not None and not throttle.acquire():
+        if throttle is not None and not throttle.acquire(_caller_address(kwargs.get("ctx"))):
             raise ToolError(
-                "The server is handling too many lookups right now. Wait a few "
-                "seconds and try again."
+                "Too many lookups right now, from you or from everyone "
+                "together. Wait a few seconds and try again."
             )
         # Every raise is `from None`: the original exception's traceback would
         # otherwise keep the per-request client (and its key) reachable.
@@ -551,6 +604,21 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         default=os.getenv("REGON_RATE_LIMIT", "5"),
         help="HTTP only: lookups per second across all callers (default 5); more are refused.",
     )
+    parser.add_argument(
+        "--per-caller-rate",
+        default=os.getenv("REGON_PER_CALLER_RATE", "1"),
+        help="HTTP only: lookups per second for one caller address (default 1, bursts of 10).",
+    )
+    parser.add_argument(
+        "--behind-proxy",
+        action="store_true",
+        default=_truthy("REGON_BEHIND_PROXY"),
+        help=(
+            "HTTP only: take the caller's address from the last X-Forwarded-For "
+            "entry. Set it only when every request comes through your own "
+            "reverse proxy; otherwise callers could fake their address."
+        ),
+    )
     args = parser.parse_args(argv)
     if args.transport not in _TRANSPORTS:
         parser.error(f"transport must be one of {', '.join(_TRANSPORTS)}; got {args.transport!r}")
@@ -566,10 +634,12 @@ def _parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
         try:
             args.max_concurrency = int(args.max_concurrency)
             args.rate_limit = float(args.rate_limit)
+            args.per_caller_rate = float(args.per_caller_rate)
         except ValueError:
-            parser.error("max-concurrency and rate-limit must be numbers")
-        if args.max_concurrency < 1 or not (0 < args.rate_limit < math.inf):
-            parser.error("max-concurrency must be at least 1 and rate-limit above 0")
+            parser.error("max-concurrency, rate-limit and per-caller-rate must be numbers")
+        rates_ok = all(0 < r < math.inf for r in (args.rate_limit, args.per_caller_rate))
+        if args.max_concurrency < 1 or not rates_ok:
+            parser.error("max-concurrency must be at least 1 and the rates above 0")
     return args
 
 
@@ -580,15 +650,18 @@ def build_http_app(
     shared_key: bool = False,
     max_concurrency: int = 8,
     rate_limit: float = 5.0,
+    per_caller_rate: float = 1.0,
+    behind_proxy: bool = False,
 ):
     """Build the Streamable HTTP ASGI app.
 
     Unless ``shared_key`` is set, callers without their own key are served from
     the GUS test database whatever REGON_API_KEY / REGON_ENV say.
     """
-    global _config, _throttle
+    global _config, _throttle, _behind_proxy
     config = _load_config()  # fail at startup, not on the first request
-    _throttle = _Throttle(max_concurrency, rate_limit)
+    _throttle = _Throttle(max_concurrency, rate_limit, per_caller_rate)
+    _behind_proxy = behind_proxy
     if not shared_key:
         _config = RegonConfig(timeout=config.timeout)
     # Host/Origin checks stop DNS rebinding against a local server, so they
@@ -653,6 +726,8 @@ def main(argv: Optional[list[str]] = None) -> None:
                 shared_key=args.shared_key,
                 max_concurrency=args.max_concurrency,
                 rate_limit=args.rate_limit,
+                per_caller_rate=args.per_caller_rate,
+                behind_proxy=args.behind_proxy,
             )
             import logging
 

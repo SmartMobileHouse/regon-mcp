@@ -93,9 +93,18 @@ jobs:
           mv "$tmp" server.json
           cat server.json
 
+      # A fixed release, checked against a known checksum before it runs with
+      # this job's OIDC token. "latest" is not used: it can point at a release
+      # that has no binaries attached yet, and it would run unverified code.
+      # To update: change both values together.
       - name: Install mcp-publisher
+        env:
+          PUBLISHER_VERSION: v1.8.24
+          PUBLISHER_SHA256: 6755b59d59dd0504b130b5d77bbbd7f21ba00f403d6cad035d478b64548a5bad
         run: |
-          curl -fsSL "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_$(uname -s | tr '[:upper:]' '[:lower:]')_$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/').tar.gz" | tar xz mcp-publisher
+          curl -fsSL -o mcp-publisher.tar.gz "https://github.com/modelcontextprotocol/registry/releases/download/${PUBLISHER_VERSION}/mcp-publisher_linux_amd64.tar.gz"
+          echo "${PUBLISHER_SHA256}  mcp-publisher.tar.gz" | sha256sum --check --strict
+          tar xzf mcp-publisher.tar.gz mcp-publisher
 
       - name: Give PyPI a moment to propagate the new version
         run: sleep 15

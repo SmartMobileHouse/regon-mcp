@@ -19,7 +19,7 @@ import html
 import re
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Optional, Sequence
 from xml.sax.saxutils import escape
 
@@ -100,7 +100,7 @@ def _result_text(raw: str, tag: str) -> str:
 
 @dataclass
 class RegonConfig:
-    api_key: str = TEST_KEY
+    api_key: str = field(default=TEST_KEY, repr=False)  # never in reprs/logs
     environment: str = "test"
     timeout: float = 30.0
 
@@ -126,12 +126,13 @@ class RegonConfig:
 class RegonClient:
     """Thread-safe client managing the BIR1 login session lifecycle."""
 
-    def __init__(self, config: Optional[RegonConfig] = None):
+    def __init__(self, config: Optional[RegonConfig] = None, *, trust_env: bool = True):
         self.config = config or RegonConfig()
         self._sid: Optional[str] = None
         self._sid_at: float = 0.0
         self._lock = threading.RLock()
-        self._http = httpx.Client(timeout=self.config.timeout)
+        # trust_env=False ignores proxy/CA settings from the environment.
+        self._http = httpx.Client(timeout=self.config.timeout, trust_env=trust_env)
 
     # ---- transport ---------------------------------------------------------
     def _post(self, action: str, body: str, sid: Optional[str]) -> str:

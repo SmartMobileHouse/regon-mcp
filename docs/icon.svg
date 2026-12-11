@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="regon-mcp">
+  <rect width="512" height="512" rx="112" fill="#14324F"/>
+  <!-- register card -->
+  <rect x="112" y="96" width="232" height="300" rx="24" fill="#F4F1EA"/>
+  <rect x="148" y="148" width="160" height="22" rx="11" fill="#14324F"/>
+  <rect x="148" y="198" width="120" height="18" rx="9" fill="#9AA9B8"/>
+  <rect x="148" y="240" width="140" height="18" rx="9" fill="#9AA9B8"/>
+  <rect x="148" y="282" width="92" height="18" rx="9" fill="#9AA9B8"/>
+  <!-- lookup lens -->
+  <circle cx="318" cy="318" r="74" fill="#14324F"/>
+  <circle cx="318" cy="318" r="50" fill="none" stroke="#E8A33D" stroke-width="22"/>
+  <path d="M356 356l50 50" stroke="#E8A33D" stroke-width="26" stroke-linecap="round"/>
+</svg>

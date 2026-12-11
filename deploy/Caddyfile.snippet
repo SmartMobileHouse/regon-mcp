@@ -1,0 +1,10 @@
+# Add to the existing Caddyfile. One hostname for every MCP server, one path
+# each. No `log` directive on purpose: the privacy policy says no access logs.
+mcp.smartmobilehouse.com {
+	reverse_proxy /regon* regon-mcp:8000
+
+	header {
+		X-Content-Type-Options "nosniff"
+		-Server
+	}
+}

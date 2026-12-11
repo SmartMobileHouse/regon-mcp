@@ -115,7 +115,10 @@ its own `REGON_API_KEY` unless you start it with `--shared-key`, so your quota
 is never spent by strangers. Use `--shared-key` only on a private network or
 behind your own rate limiting: it lets every caller without a key use yours.
 
-The server keeps no access log.
+**Built-in limits.** At most 8 lookups run at once and 5 a second across all
+callers (`--max-concurrency`, `--rate-limit`); the rest are refused with a
+"try again" error. Responses from GUS are capped in size and time. The server
+keeps no access log and does not log requests.
 
 ## Configuration
 
@@ -128,6 +131,7 @@ The server keeps no access log.
 | `REGON_HOST` / `REGON_PORT` | `127.0.0.1` / `8000` | Bind address for the HTTP transport. |
 | `REGON_PATH` | `/mcp` | URL path of the HTTP endpoint (same as `--path`), e.g. `/regon`. |
 | `REGON_SHARED_KEY` | unset | HTTP only: `1` lets callers without their own key use `REGON_API_KEY` (same as `--shared-key`). |
+| `REGON_MAX_CONCURRENCY` / `REGON_RATE_LIMIT` | `8` / `5` | HTTP only: lookups at once, and per second, across all callers. |
 | `REGON_PUBLIC` | unset | HTTP only: `1` to accept any `Host`/`Origin` (same as `--public`). |
 
 Use `REGON_ENV=prod` only with a real `USER_KEY`; the test key works only

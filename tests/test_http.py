@@ -52,9 +52,12 @@ class FakeGus:
 @pytest.fixture
 def gus(monkeypatch):
     fake = FakeGus()
-    monkeypatch.setattr(RegonClient, "_post", lambda self, a, b, sid: fake.post(self, a, b, sid))
+    monkeypatch.setattr(
+        RegonClient, "_post", lambda self, a, b, sid, timeout=None: fake.post(self, a, b, sid)
+    )
     monkeypatch.setattr(server, "_client", None)
     monkeypatch.setattr(server, "_config", None)
+    monkeypatch.setattr(server, "_throttle", None)
     monkeypatch.setenv("REGON_API_KEY", OPERATOR_KEY)
     monkeypatch.setenv("REGON_ENV", "prod")
     return fake
@@ -186,3 +189,72 @@ def test_foreign_host_is_refused_unless_public(gus):
     with _http(public=True) as http:
         ok = _call(http, {"Host": "mcp.example.com", "Origin": "https://claude.ai"})
         assert ok.status_code == 200
+
+
+def test_flood_is_refused_without_reaching_gus(gus):
+    with _http(rate_limit=0.001, max_concurrency=2) as http:
+        first = _call(http)  # the burst allowance is one lookup
+        second = _call(http, {"X-Regon-Api-Key": USER_KEY})
+    assert "isError" not in first.json()["result"] or not first.json()["result"]["isError"]
+    assert second.json()["result"]["isError"] is True
+    assert "too many lookups" in _text(second)
+    assert gus.actions(USER_KEY) == []
+
+
+def test_concurrency_cap_refuses_instead_of_queueing(gus):
+    release = threading.Event()
+    entered = threading.Event()
+
+    def slow(key):
+        entered.set()
+        release.wait(5)
+        return _search(GUS_ROW)
+
+    gus.search_response = slow
+    with _http(max_concurrency=1, rate_limit=100) as http:
+        results = {}
+        t = threading.Thread(target=lambda: results.update(a=_call(http)))
+        t.start()
+        assert entered.wait(5)
+        busy = _call(http)
+        release.set()
+        t.join()
+        after = _call(http)
+    assert "too many lookups" in _text(busy)
+    assert json.loads(_text(results["a"]))["count"] == 1
+    assert json.loads(_text(after))["count"] == 1  # the slot was given back
+
+
+def test_key_reflected_in_a_record_is_not_relayed(gus):
+    """A compromised upstream must not be able to hand the key back as data."""
+    gus.search_response = lambda key: _search(
+        f"&lt;root&gt;&lt;dane&gt;&lt;Nazwa&gt;FIRMA {key}&lt;/Nazwa&gt;&lt;/dane&gt;&lt;/root&gt;"
+    )
+    with _http() as http:
+        response = _call(http, {"X-Regon-Api-Key": USER_KEY})
+    assert response.json()["result"]["isError"] is True
+    assert USER_KEY not in response.text
+
+
+@pytest.mark.parametrize("method", ["GET", "DELETE", "PUT"])
+def test_only_post_is_served(gus, method):
+    with _http(public=True) as http:
+        response = http.request(method, "/regon", headers=HEADERS)
+    assert response.status_code == 405
+
+
+def test_oversized_request_body_is_refused(gus):
+    with _http() as http:
+        response = _call(http, nip="5" * 100_000)
+    assert response.status_code == 413
+    assert gus.calls == []
+
+
+def test_listen_stream_is_not_offered(gus):
+    with _http() as http:
+        response = http.post(
+            "/regon",
+            headers=HEADERS,
+            json={"jsonrpc": "2.0", "id": 1, "method": "subscriptions/listen", "params": {}},
+        )
+    assert "error" in response.json()

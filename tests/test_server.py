@@ -4,6 +4,8 @@ import asyncio
 
 import pytest
 
+from mcp.server.mcpserver.exceptions import ToolError
+
 from regon_mcp import server
 
 EXPECTED_TOOLS = [
@@ -30,9 +32,9 @@ def test_list_report_types_offline_has_source():
 
 def test_invalid_identifier_rejected_before_network():
     # normalize_* raises ValueError before any BIR call is made.
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolError):
         server.search_by_nip("abc")
-    with pytest.raises(ValueError):
+    with pytest.raises(ToolError):
         server.get_full_report("000331501", "NotAReport")
 
 
@@ -71,7 +73,7 @@ class _FailingClient:
 )
 def test_upstream_errors_say_what_to_do(monkeypatch, exc, expected):
     monkeypatch.setattr(server, "_get_client", lambda: _FailingClient(exc))
-    with pytest.raises(type(exc)) as info:
+    with pytest.raises(ToolError) as info:
         server.search_by_nip("5261040828")
     message = str(info.value)
     assert expected in message
@@ -91,7 +93,7 @@ def test_empty_result_explains_itself(monkeypatch):
 
 
 def test_bulk_limit_error_names_the_limit():
-    with pytest.raises(ValueError, match="batches of 20"):
+    with pytest.raises(ToolError, match="batches of 20"):
         server.search_bulk(["5261040828"] * 21, "nip")
 
 
@@ -101,7 +103,7 @@ class _Ctx:
 
 
 def test_malformed_caller_key_is_rejected_without_echo():
-    with pytest.raises(ValueError) as info:
+    with pytest.raises(ToolError) as info:
         server.search_by_nip("5261040828", ctx=_Ctx({"x-regon-api-key": "not a key!"}))
     assert "not a key!" not in str(info.value)
 
@@ -112,7 +114,7 @@ def test_context_is_not_exposed_as_a_tool_argument():
 
 
 def test_blank_caller_key_is_an_error_not_a_fallback():
-    with pytest.raises(ValueError, match="X-Regon-Api-Key"):
+    with pytest.raises(ToolError, match="X-Regon-Api-Key"):
         server.search_by_nip("5261040828", ctx=_Ctx({"x-regon-api-key": "   "}))
 
 

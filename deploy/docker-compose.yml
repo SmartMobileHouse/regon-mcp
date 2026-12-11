@@ -1,8 +1,4 @@
-# Hosted regon-mcp behind an existing Caddy container.
-#
-# Joins the Docker network Caddy is on (here `shared_web`) so Caddy can reach
-# it by name; no port is published to the host. Start with:
-#   docker compose -f deploy/docker-compose.yml up -d --build
+# Hosted regon-mcp behind an existing Caddy container. See deploy/README.md.
 services:
   regon-mcp:
     build:
@@ -10,10 +6,29 @@ services:
     restart: unless-stopped
     expose:
       - "8000"
+    # A network of its own, shared only with Caddy: callers' keys cross it in
+    # clear text, so no other service should sit on it.
     networks:
-      - web
+      - mcp_edge
+    # The server writes nothing and needs no privileges.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    # A flood can slow this container down but not take the host with it.
+    mem_limit: 256m
+    pids_limit: 128
+    cpus: 1.0
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
 
 networks:
-  web:
-    name: shared_web
+  mcp_edge:
+    name: mcp_edge
     external: true

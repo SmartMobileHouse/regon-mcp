@@ -156,3 +156,66 @@ def test_logout_calls_wyloguj():
     c.login()
     assert c.logout() is True
     assert fake.wyloguj == 1
+
+
+# ---- hostile upstream -------------------------------------------------------
+
+def test_parsing_stays_fast_on_pathological_responses():
+    """No pattern may backtrack across the body, whatever the upstream sends."""
+    import time
+
+    from regon_mcp.client import _result_text
+    from regon_mcp.errors import RegonError
+
+    hostile = [
+        "<s:Envelope>" + "<ZalogujResult>" * 200_000 + "</s:Envelope>",
+        "<s:Envelope>" + "<ZalogujResult " * 200_000 + "</s:Envelope>",
+        "<Envelope " * 300_000,
+        "<s:Envelope>" + "<s:Text>" * 200_000 + "</s:Envelope>",
+        "<s:Envelope>" + "<s:Text " * 200_000 + "</s:Envelope>",
+    ]
+    started = time.monotonic()
+    for raw in hostile:
+        try:
+            _result_text(raw, "ZalogujResult")
+        except RegonError:
+            pass
+    assert time.monotonic() - started < 2
+
+
+@pytest.mark.parametrize(
+    "body, expected",
+    [
+        ("<ZalogujResult>abc</ZalogujResult>", "abc"),
+        ('<ZalogujResult xmlns="x">a&amp;b</ZalogujResult>', "a&b"),
+        ("<ZalogujResult/>", ""),
+        ("<ZalogujResult />", ""),
+        ("<ZalogujResultX>no</ZalogujResultX><ZalogujResult>yes</ZalogujResult>", "yes"),
+    ],
+)
+def test_result_text_extraction(body, expected):
+    from regon_mcp.client import _result_text
+
+    assert _result_text(f"<s:Envelope>{body}</s:Envelope>", "ZalogujResult") == expected
+
+
+def test_fault_text_is_capped():
+    from regon_mcp.client import _result_text
+
+    with pytest.raises(RegonProtocolError) as info:
+        _result_text(_fault("x" * 5000), "ZalogujResult")
+    assert len(str(info.value)) < 400
+
+
+def test_oversized_response_is_abandoned(monkeypatch):
+    import regon_mcp.client as client_module
+
+    monkeypatch.setattr(client_module, "_MAX_RESPONSE_BYTES", 1000)
+
+    def handler(request):
+        return httpx.Response(200, content=b"x" * 5000)
+
+    client = RegonClient(RegonConfig())
+    client._http = httpx.Client(transport=httpx.MockTransport(handler))
+    with pytest.raises(RegonProtocolError, match="maximum allowed size"):
+        client.login()

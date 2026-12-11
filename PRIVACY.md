@@ -48,7 +48,10 @@ the record is returned to your assistant. That is the only use.
 The hosted server keeps no access logs: it does not record your IP address,
 the identifiers you look up or your GUS key. Technical messages from the
 software itself (for example that a request to GUS was made or failed) may be
-logged to keep the service running; they contain none of these.
+logged to keep the service running; they contain none of these. If a request
+fails because the service is unavailable, the web server records an error
+entry with the time and a shortened IP address (its last part removed), never
+your GUS key or what you looked up.
 
 ## Personal data in the register
 

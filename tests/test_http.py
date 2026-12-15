@@ -747,6 +747,9 @@ def test_repeated_grant_types_do_not_inflate_the_client_id(gus):
 def test_loopback_redirect_query_may_not_reuse_oauth_names(gus):
     with _http() as http:
         assert _register(http, "http://localhost:5000/cb?listener=1").status_code == 201
+        # A query the SDK would rewrite when adding the code is refused.
+        assert _register(http, "http://localhost:5000/cb?listener=1&mode=").status_code == 400
+        assert _register(http, "http://localhost:5000/cb?a=1&a=2").status_code == 201  # kept as is
         for name in ("code", "state", "error", "iss"):
             assert _register(http, f"http://localhost:5000/cb?{name}=1").status_code == 400, name
 
@@ -802,7 +805,8 @@ def test_expired_sign_ins_are_swept(gus):
     with _http() as http:
         provider = runtime.current().auth
         provider._remember("old", 0, int(time.time()) - 1)  # its refresh token has expired
-        provider._sweep(time.time(), force=True)
+        provider._next_sweep = 0
+        provider._sweep(time.time())
         assert "old" not in provider._sign_ins
 
 
@@ -813,3 +817,39 @@ def test_sign_in_with_a_trailing_slash_is_not_redirected(gus):
         )
     assert response.status_code == 404  # no 307 that would re-post the key elsewhere
     assert gus.calls == []
+
+
+def test_untracked_refresh_at_capacity_does_not_grow_the_table(gus, monkeypatch):
+    monkeypatch.setattr(oauth, "_MAX_SIGN_INS", 1)
+    with _http() as http:
+        client_id, before_restart = _sign_in(http, USER_KEY)
+        provider = runtime.current().auth
+        provider._sign_ins.clear()  # as after a restart
+        _sign_in(http, OTHER_KEY)  # a new sign-in fills the table
+        response = http.post(
+            "/regon/token",
+            data={"grant_type": "refresh_token", "refresh_token": before_restart["refresh_token"], "client_id": client_id},
+        )
+        assert response.json()["error"] == "invalid_request"
+        assert len(provider._sign_ins) == 1
+
+
+def test_refusals_at_capacity_do_not_rescan_the_table_each_time(gus, monkeypatch):
+    monkeypatch.setattr(oauth, "_MAX_SIGN_INS", 1)
+    with _http() as http:
+        provider = runtime.current().auth
+        provider._remember("live", 0, int(time.time()) + 3600)
+        scans = []
+        real_sweep = provider._sweep
+
+        def counting(now, full=False):
+            before = provider._last_sweep
+            real_sweep(now, full)
+            if provider._last_sweep != before:
+                scans.append(now)
+
+        monkeypatch.setattr(provider, "_sweep", counting)
+        for _ in range(50):
+            with pytest.raises(oauth.TokenError):
+                provider._make_room(time.time())
+        assert len(scans) <= 1

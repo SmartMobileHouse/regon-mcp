@@ -102,6 +102,8 @@ def redirect_allowed(uri: str) -> bool:
         and (parsed.hostname or "") in _LOOPBACK_HOSTS
         and not parsed.fragment
         and not (set(parse_qs(parsed.query, keep_blank_values=True)) & _RESPONSE_PARAMS)
+        # Only a query the SDK passes back unchanged when it adds the code.
+        and construct_redirect_uri(uri) == uri
         and parsed.username is None
         and parsed.password is None
     )
@@ -214,6 +216,7 @@ class GusKeyProvider:
         # one entry per sign-in, so a spent refresh token is refused.
         self._sign_ins: dict[str, tuple[int, float]] = {}
         self._next_sweep = 0.0
+        self._last_sweep = 0.0
 
     # Every sealed value names this server, so a value made by another
     # deployment that happens to share the secret is refused here.
@@ -224,14 +227,23 @@ class GusKeyProvider:
         body = self._sealer.open(kind, sealed)
         return body if body is not None and body.get("aud") == self.public_url else None
 
-    def _sweep(self, now: float, force: bool = False) -> None:
+    def _sweep(self, now: float, full: bool = False) -> None:
         """Forget spent codes and sign-ins whose refresh token has expired.
-        Runs at most once a minute unless forced."""
-        if now < self._next_sweep and not force:
+        Runs at most once a minute, or every 5 seconds while the table is full."""
+        if now < (self._last_sweep + 5 if full else self._next_sweep):
             return
+        self._last_sweep = now
         self._next_sweep = now + 60
         self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
         self._sign_ins = {i: v for i, v in self._sign_ins.items() if v[1] > now}
+
+    def _make_room(self, now: float) -> None:
+        """Ensure a new sign-in can be tracked, or refuse it."""
+        self._sweep(now)
+        if len(self._sign_ins) >= _MAX_SIGN_INS:
+            self._sweep(now, full=True)
+            if len(self._sign_ins) >= _MAX_SIGN_INS:
+                raise TokenError("invalid_request", "Too many active sign-ins right now; try again later.")
 
     def _remember(self, sign_in_id: str, generation: int, refresh_expires_at: int) -> None:
         self._sign_ins[sign_in_id] = (generation, refresh_expires_at)
@@ -347,11 +359,7 @@ class GusKeyProvider:
         self, client: OAuthClientInformationFull, authorization_code: _Code
     ) -> OAuthToken:
         now = time.time()
-        self._sweep(now)
-        if len(self._sign_ins) >= _MAX_SIGN_INS:
-            self._sweep(now, force=True)
-            if len(self._sign_ins) >= _MAX_SIGN_INS:
-                raise TokenError("invalid_request", "Too many active sign-ins right now; try again later.")
+        self._make_room(now)
         self._used_codes[authorization_code.jti] = authorization_code.expires_at
         sign_in_id = secrets.token_urlsafe(12)
         tokens, refresh_expires_at = self._tokens(
@@ -407,7 +415,11 @@ class GusKeyProvider:
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: _Refresh, scopes: list[str]
     ) -> OAuthToken:
-        self._sweep(time.time())
+        now = time.time()
+        if refresh_token.sign_in_id in self._sign_ins:
+            self._sweep(now)
+        else:  # not tracked (after a restart): it needs room like a new sign-in
+            self._make_room(now)
         generation = refresh_token.generation + 1
         tokens, refresh_expires_at = self._tokens(
             client.client_id, refresh_token.gus_key, scopes or refresh_token.scopes,

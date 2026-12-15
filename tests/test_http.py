@@ -668,6 +668,9 @@ def test_server_remembers_one_entry_per_sign_in_however_often_refreshed(gus):
         "https://user:pw@mcp.example.com/regon",
         "http://mcp.example.com/regon",
         "https://mcp.example.com/",
+        "https://mcp.example.com/regon?",
+        "https://mcp.example.com/regon#",
+        "https://mcp.example.com/authorize",
     ],
 )
 def test_unservable_public_urls_are_refused_at_startup(url):
@@ -741,9 +744,11 @@ def test_repeated_grant_types_do_not_inflate_the_client_id(gus):
     assert len(response["client_id"]) < 1000
 
 
-def test_loopback_redirects_with_a_query_are_refused(gus):
+def test_loopback_redirect_query_may_not_reuse_oauth_names(gus):
     with _http() as http:
-        assert _register(http, "http://localhost:5000/cb?listener=1").status_code == 400
+        assert _register(http, "http://localhost:5000/cb?listener=1").status_code == 201
+        for name in ("code", "state", "error", "iss"):
+            assert _register(http, f"http://localhost:5000/cb?{name}=1").status_code == 400, name
 
 
 def test_metadata_answers_browser_preflight_and_only_get(gus):
@@ -772,16 +777,39 @@ def test_tokens_never_outlive_the_sign_in_cap(gus, monkeypatch):
         assert provider.key_for(tokens.access_token) is None
 
 
-def test_ended_sign_ins_are_forgotten_and_the_table_is_capped(gus, monkeypatch):
-    monkeypatch.setattr(oauth, "_MAX_SIGN_INS", 3)
+def test_full_sign_in_table_refuses_new_sign_ins_but_keeps_live_ones(gus, monkeypatch):
+    monkeypatch.setattr(oauth, "_MAX_SIGN_INS", 1)
+    with _http() as http:
+        client_id, tokens = _sign_in(http, USER_KEY)
+        request, verifier = _start_sign_in(http, client_id)
+        code = parse_qs(urlparse(_submit_key(http, request, OTHER_KEY).headers["location"]).query)["code"][0]
+        refused = _exchange(http, client_id, code, verifier)
+
+        def refresh(token):
+            return http.post(
+                "/regon/token",
+                data={"grant_type": "refresh_token", "refresh_token": token, "client_id": client_id},
+            )
+
+        rotated = refresh(tokens["refresh_token"])  # the live sign-in still rotates
+        replayed = refresh(tokens["refresh_token"])  # and its spent token stays spent
+    assert refused.json()["error"] == "invalid_request"
+    assert rotated.status_code == 200
+    assert replayed.json()["error"] == "invalid_grant"
+
+
+def test_expired_sign_ins_are_swept(gus):
     with _http() as http:
         provider = runtime.current().auth
-        for i in range(5):
-            provider._remember(f"sid{i}", 0, int(time.time()) + 3600)
-            provider._sweep(time.time())
-        assert len(provider._sign_ins) <= 3
-        assert "sid4" in provider._sign_ins  # the newest are kept
         provider._remember("old", 0, int(time.time()) - 1)  # its refresh token has expired
-        provider._next_sweep = 0
-        provider._sweep(time.time())
+        provider._sweep(time.time(), force=True)
         assert "old" not in provider._sign_ins
+
+
+def test_sign_in_with_a_trailing_slash_is_not_redirected(gus):
+    with _http() as http:
+        response = http.post(
+            "/regon/sign-in/", data={"request": "x", "api_key": USER_KEY}, follow_redirects=False
+        )
+    assert response.status_code == 404  # no 307 that would re-post the key elsewhere
+    assert gus.calls == []

@@ -41,6 +41,7 @@ from mcp.server.auth.provider import (
     AuthorizeError,
     RefreshToken,
     RegistrationError,
+    TokenError,
     construct_redirect_uri,
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
@@ -72,8 +73,11 @@ _MAX_URI = 512
 _MAX_CLIENT_ID = 2048
 _STATE = re.compile(r"\A[\x20-\x7e]{0,256}\Z")  # RFC 6749 VSCHAR, bounded
 _PUBLIC_PATH = re.compile(r"\A(/[A-Za-z0-9_-]+)+\Z")
-# Remembered sign-ins (one small entry each); past this the oldest are dropped.
+# Remembered sign-ins (one small entry each). When full, new sign-ins are
+# refused until entries expire; live ones are never dropped.
 _MAX_SIGN_INS = 100_000
+# Query names the server adds to a redirect; a client's own may not reuse them.
+_RESPONSE_PARAMS = {"code", "state", "error", "error_description", "error_uri", "iss"}
 
 
 def _valid_challenge(challenge: str) -> bool:
@@ -97,7 +101,7 @@ def redirect_allowed(uri: str) -> bool:
         parsed.scheme == "http"
         and (parsed.hostname or "") in _LOOPBACK_HOSTS
         and not parsed.fragment
-        and not parsed.query  # the SDK would drop it when adding the code
+        and not (set(parse_qs(parsed.query, keep_blank_values=True)) & _RESPONSE_PARAMS)
         and parsed.username is None
         and parsed.password is None
     )
@@ -108,19 +112,31 @@ def canonical_url(url: str) -> str:
     return str(AnyHttpUrl(url)).rstrip("/")
 
 
+# Paths the app itself serves at the host root; the endpoint cannot be one.
+_RESERVED_PATHS = {"/authorize", "/token", "/register"}
+
+
 def public_url(url: str) -> str:
-    """The canonical public URL, or ValueError if it cannot be served as given."""
-    canonical = canonical_url(url)
+    """The canonical public URL, or ValueError if it cannot be served as given.
+
+    Error messages never repeat the URL: it might contain credentials.
+    """
+    if "?" in url or "#" in url:
+        raise ValueError("the public URL must have no query or fragment")
+    try:
+        canonical = canonical_url(url)
+    except ValueError:
+        raise ValueError("the public URL is not a valid URL") from None
     parsed = urlparse(canonical)
     loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
     if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
-        raise ValueError(f"must be an https:// URL; got {url!r}")
-    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.params:
-        raise ValueError(f"must have no credentials, query or fragment; got {url!r}")
-    if not _PUBLIC_PATH.match(parsed.path):
+        raise ValueError("the public URL must start with https://")
+    if parsed.username or parsed.password or parsed.params:
+        raise ValueError("the public URL must not contain credentials or parameters")
+    if not _PUBLIC_PATH.match(parsed.path) or parsed.path in _RESERVED_PATHS:
         raise ValueError(
-            "must end in a path of letters, digits, '-' and '_', "
-            f"e.g. https://mcp.example.com/regon; got {url!r}"
+            "the public URL must end in a path of letters, digits, '-' and '_', "
+            "such as https://mcp.example.com/regon (and not /authorize, /token or /register)"
         )
     return canonical
 
@@ -208,22 +224,16 @@ class GusKeyProvider:
         body = self._sealer.open(kind, sealed)
         return body if body is not None and body.get("aud") == self.public_url else None
 
-    def _sweep(self, now: float) -> None:
+    def _sweep(self, now: float, force: bool = False) -> None:
         """Forget spent codes and sign-ins whose refresh token has expired.
-
-        Runs at most once a minute. If the table is still over its cap, the
-        oldest sign-ins are dropped; a refresh token of a dropped sign-in is
-        then accepted once more, as after a restart.
-        """
-        if now >= self._next_sweep:
-            self._next_sweep = now + 60
-            self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
-            self._sign_ins = {i: v for i, v in self._sign_ins.items() if v[1] > now}
-        while len(self._sign_ins) >= _MAX_SIGN_INS:
-            self._sign_ins.pop(next(iter(self._sign_ins)))
+        Runs at most once a minute unless forced."""
+        if now < self._next_sweep and not force:
+            return
+        self._next_sweep = now + 60
+        self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
+        self._sign_ins = {i: v for i, v in self._sign_ins.items() if v[1] > now}
 
     def _remember(self, sign_in_id: str, generation: int, refresh_expires_at: int) -> None:
-        self._sign_ins.pop(sign_in_id, None)  # re-insert: newest last, oldest first
         self._sign_ins[sign_in_id] = (generation, refresh_expires_at)
 
     # ---- clients (RFC 7591 dynamic registration) ---------------------------
@@ -338,6 +348,10 @@ class GusKeyProvider:
     ) -> OAuthToken:
         now = time.time()
         self._sweep(now)
+        if len(self._sign_ins) >= _MAX_SIGN_INS:
+            self._sweep(now, force=True)
+            if len(self._sign_ins) >= _MAX_SIGN_INS:
+                raise TokenError("invalid_request", "Too many active sign-ins right now; try again later.")
         self._used_codes[authorization_code.jti] = authorization_code.expires_at
         sign_in_id = secrets.token_urlsafe(12)
         tokens, refresh_expires_at = self._tokens(

@@ -189,6 +189,9 @@ def build_http_app(
         transport_security=_LOCALHOST_ONLY if loopback else _ANY_HOST,
         max_request_body_size=_MAX_REQUEST_BYTES,
     )
+    # No automatic trailing-slash redirects: one to the sign-in page would be
+    # a 307 that makes a browser re-post the key, possibly to a plain http URL.
+    app.router.redirect_slashes = False
     return _serve_auth_under(app, prefix, auth)
 
 

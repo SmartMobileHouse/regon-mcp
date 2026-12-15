@@ -74,7 +74,15 @@ container; Caddy terminates HTTPS and forwards `POST /regon` to it.
 - Uploads are capped in size (64 KB) but not in time: Caddy has no default
   deadline for a slowly sent request body, so slow clients can hold
   connections. The server refuses more than 100 at once. To bound it at the
-  edge, set `timeouts { read_body 30s }` in Caddy's global `servers` option;
-  that applies to every site on that Caddy, so check it suits them first.
+  edge, add this to Caddy's global options block; it applies to every site on
+  that Caddy, so check it suits them first:
+
+  ```
+  servers {
+  	timeouts {
+  		read_body 30s
+  	}
+  }
+  ```
 - To update, rebuild from a newer tag. Re-pin the base image digests in the
   `Dockerfile` from time to time to pick up operating-system fixes.

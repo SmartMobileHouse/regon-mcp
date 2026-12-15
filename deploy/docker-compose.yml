@@ -4,6 +4,11 @@ services:
     build:
       context: ..
     restart: unless-stopped
+    # REGON_PUBLIC_URL and REGON_TOKEN_SECRET, kept next to this file and out
+    # of git (see deploy/README.md).
+    env_file:
+      - path: .env
+        required: true
     expose:
       - "8000"
     # A network of its own, shared only with Caddy: callers' keys cross it in

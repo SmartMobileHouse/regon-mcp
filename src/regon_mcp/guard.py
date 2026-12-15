@@ -12,26 +12,23 @@ import json
 from contextlib import contextmanager
 from typing import Callable, Iterator, Optional, TypeVar
 
+from mcp.server.auth.middleware.auth_context import get_access_token
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import runtime
 from .client import RegonClient, RegonConfig, TEST_KEY
+from .oauth import key_environment, key_fingerprint
 from .errors import RegonAuthError, RegonError, RegonProtocolError, RegonTransportError
-
-# HTTP header in which a caller may send their own GUS production USER_KEY.
-# A standard name on purpose: Claude only lets users add request headers with
-# well-known authentication names (authorization, x-api-key, x-auth-token).
-USER_KEY_HEADER = "x-api-key"
 
 _BUSY = (
     "Too many lookups right now, from you or from everyone together. "
     "Wait a few seconds and try again."
 )
 _CALLER_KEY_REJECTED = (
-    "GUS rejected the USER_KEY sent in the X-Api-Key header, so no lookup "
-    "was made. Check the key in the connector settings; it must be a production "
-    "key issued by GUS (regon_bir@stat.gov.pl)."
+    "GUS no longer accepts the API key you signed in with, so no lookup was "
+    "made. Disconnect and reconnect the connector to sign in with a valid key "
+    "issued by GUS (regon_bir@stat.gov.pl)."
 )
 # First match wins, so subclasses come before RegonError.
 _MESSAGES: list[tuple[type[Exception], str]] = [
@@ -66,41 +63,45 @@ def _headers(ctx: Optional[Context]):
         return None
 
 
-def _user_key(ctx: Optional[Context]) -> Optional[str]:
-    """The caller's own GUS key from the request headers, if one was sent."""
-    headers = _headers(ctx)
-    if not headers or USER_KEY_HEADER not in headers:
-        return None
-    getlist = getattr(headers, "getlist", None)
-    if getlist is not None and len(getlist(USER_KEY_HEADER)) > 1:
-        raise ValueError(
-            "The request carries more than one X-Api-Key header; send exactly one."
-        )
-    key = (headers.get(USER_KEY_HEADER) or "").strip()
-    # A header that is present but blank or malformed is an error, never a
-    # silent fall back to the server's own key.
-    if not key or len(key) > 64 or not (key.isascii() and key.isalnum()):
-        raise ValueError(
-            "The X-Api-Key header does not hold a GUS USER_KEY (letters "
-            "and digits only). Check the key in the connector settings, or "
-            "remove the header."
-        )
+def _user_key() -> Optional[str]:
+    """The GUS key the caller signed in with, from their access token."""
+    token = get_access_token()
+    provider = runtime.current().auth
+    if token is None or provider is None:
+        return None  # stdio: the server's own configuration applies
+    key = provider.key_for(token.token)
+    if key is None:  # the SDK accepted the token a moment ago; it has just expired
+        raise ValueError("Your sign-in has expired. Try again; the connector will renew it.")
     return key
 
 
-def _caller_address(ctx: Optional[Context]) -> Optional[str]:
-    """Network address of the caller, used for per-caller throttling only."""
-    headers = _headers(ctx)
-    if headers is None:
-        return None
+def address_of(headers, client) -> Optional[str]:
+    """Network address of a caller, used for per-caller throttling only."""
     if runtime.current().behind_proxy:
         # The proxy appends the address it saw, so only the last entry is
         # trustworthy; anything before it is whatever the client sent.
-        last = headers.get("x-forwarded-for", "").rsplit(",", 1)[-1].strip()
+        last = (headers.get("x-forwarded-for") or "").rsplit(",", 1)[-1].strip()
         if last:
             return last[:64]
-    client = getattr(ctx.request_context.request, "client", None)
     return getattr(client, "host", None)
+
+
+def _caller_id(ctx: Optional[Context]) -> Optional[str]:
+    """Who a call counts against for per-caller throttling.
+
+    A signed-in call is counted per GUS key: Claude's requests all come from
+    Anthropic's servers, so their network address says nothing about the user.
+    """
+    token = get_access_token()
+    provider = runtime.current().auth
+    if token is not None and provider is not None:
+        key = provider.key_for(token.token)
+        if key:
+            return key_fingerprint(key)
+    headers = _headers(ctx)
+    if headers is None:
+        return None
+    return address_of(headers, getattr(ctx.request_context.request, "client", None))
 
 
 @contextmanager
@@ -110,7 +111,7 @@ def _admitted(ctx: Optional[Context]) -> Iterator[None]:
     if throttle is None:
         yield
         return
-    if not throttle.acquire(_caller_address(ctx)):
+    if not throttle.acquire(_caller_id(ctx)):
         raise ToolError(_BUSY)
     try:
         yield
@@ -119,16 +120,20 @@ def _admitted(ctx: Optional[Context]) -> Iterator[None]:
 
 
 @contextmanager
-def _caller_client(ctx: Optional[Context]) -> Iterator[Optional[RegonClient]]:
-    """A GUS client on the caller's own key for this one call, if they sent one."""
-    key = _user_key(ctx)
+def _caller_client() -> Iterator[Optional[RegonClient]]:
+    """A GUS client on the caller's own key for this one call, if they signed in."""
+    key = _user_key()
     if key is None:
         yield None
         return
-    # A caller's own key is always a production key. trust_env=False: it must
-    # reach GUS directly, never through a proxy from the server's environment.
+    # trust_env=False: the key must reach GUS directly, never through a proxy
+    # configured in the server's environment.
     client = RegonClient(
-        RegonConfig(api_key=key, environment="prod", timeout=runtime.current().config.timeout),
+        RegonConfig(
+            api_key=key,
+            environment=key_environment(key),
+            timeout=runtime.current().config.timeout,
+        ),
         trust_env=False,
     )
     del key  # the client holds the only copy from here on
@@ -179,7 +184,7 @@ def tool_call(fn: _F) -> _F:
             # `from None`: the original traceback would keep the per-request
             # client (and its key) reachable after the call.
             try:
-                with _caller_client(ctx) as client:
+                with _caller_client() as client:
                     by_caller_key = client is not None
                     result = fn(*args, **kwargs)
                     if client is not None and client.leaks_into(

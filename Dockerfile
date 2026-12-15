@@ -18,6 +18,7 @@ ENV PATH="/app/.venv/bin:$PATH" PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1
 USER 10001
 
 EXPOSE 8000
-# REGON_API_KEY is deliberately not set: callers send their own GUS key in the
-# X-Api-Key header, and requests without one get the GUS test database.
-CMD ["regon-mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8000", "--path", "/regon", "--public", "--behind-proxy"]
+# Users sign in with their own GUS key; the server's REGON_API_KEY is not used.
+# Set at run time: REGON_PUBLIC_URL (e.g. https://mcp.example.com/regon) and
+# REGON_TOKEN_SECRET (see deploy/README.md).
+CMD ["regon-mcp", "--transport", "streamable-http", "--host", "0.0.0.0", "--port", "8000", "--behind-proxy"]

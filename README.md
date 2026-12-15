@@ -119,37 +119,43 @@ During development, point it at a local checkout instead:
 ## Host it as a remote server
 
 The same program can serve MCP over Streamable HTTP, so claude.ai and other
-remote clients can connect to it by URL (needs regon-mcp 0.3 or later):
+remote clients can connect to it by URL (needs regon-mcp 0.4 or later):
 
 ```bash
-uvx "regon-mcp>=0.3" --transport streamable-http --host 127.0.0.1 --port 8000 --path /regon --public
+export REGON_TOKEN_SECRET="$(python -c 'from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())')"
+uvx "regon-mcp>=0.4" --transport streamable-http --host 127.0.0.1 --port 8000 \
+  --public-url https://mcp.example.com/regon
 ```
 
-Put it behind a reverse proxy that terminates HTTPS (for example
-`https://mcp.example.com/regon`). `--public` tells the server to answer
-requests for that public hostname; without it only `localhost` requests are
-answered, whatever address is bound. A `Dockerfile` and a Compose/Caddy
-example are in [`deploy/`](deploy/).
+Put it behind a reverse proxy that terminates HTTPS at the public URL. The
+server answers at the URL's path, and its sign-in endpoints sit under the same
+path, so several servers can share one hostname. A `Dockerfile` and a
+Compose/Caddy example are in [`deploy/`](deploy/).
 
-**Callers bring their own key.** A caller sends their own GUS production
-`USER_KEY` in the `X-Api-Key` request header (in Claude: the
-request-header field when adding the connector). The server uses it for that
-one request only: it logs in to GUS, runs the lookup and logs out (best
-effort; GUS expires sessions itself after 60 minutes). The key is never written
-to disk, logged or cached, never appears in a response, and goes to GUS
-directly, ignoring any proxy configured in the server's environment. Lookups
-count against the caller's own GUS limits.
+**Users sign in with their own GUS key.** Every call needs OAuth sign-in
+(dynamic client registration and PKCE, as Claude expects). The sign-in page
+asks for the user's GUS API key, checks it with GUS once, and seals it into the
+tokens the client receives: encrypted and authenticated with
+`REGON_TOKEN_SECRET`, so only this server can read them. The server keeps no
+database and stores no keys. For each lookup it opens the token, logs in to GUS
+with the key, runs the lookup and logs out. The public test key
+(`abcde12345abcde12345`) signs in to GUS's anonymized test database, for trying
+the connector out. The server never uses its own `REGON_API_KEY` over HTTP.
 
-**Callers without a key get the test database.** Over HTTP the server never
-uses its own `REGON_API_KEY`, so the operator's quota cannot be spent by
-strangers.
+Tokens last an hour and are renewed with a refresh token that lasts 30 days
+from its last use; every sign-in ends 90 days after the key was entered. Because nothing is stored, a single token cannot be revoked;
+changing `REGON_TOKEN_SECRET` signs everyone out. Sign-in only redirects to
+Claude (`https://claude.ai/api/mcp/auth_callback`) or to a loopback address,
+so a sign-in link cannot hand a code to another site.
 
 **Built-in limits.** At most 8 lookups run at once and 5 a second across all
-callers, and 1 a second (bursts of 10) from one address; the rest are refused
-with a "try again" error. Behind your own reverse proxy add `--behind-proxy`,
-so callers are told apart by the address the proxy reports in
-`X-Forwarded-For`. Responses from GUS are capped in size and time. The server
-keeps no access log and does not log requests.
+callers, and 1 a second (bursts of 10) per signed-in GUS key; sign-in attempts
+are limited the same way per network address. The rest are refused with a
+"try again" error. Lookups are counted per key because Claude's requests all
+come from Anthropic's servers. Behind your own reverse proxy add
+`--behind-proxy`, so sign-in attempts are told apart by the address the proxy
+reports in `X-Forwarded-For`. Responses from GUS are capped in size and time.
+The server keeps no access log and does not log requests.
 
 ## Configuration
 
@@ -175,9 +181,9 @@ that says what happened and what to do:
 | `count: 0` with a `message` | No such entity, or you are on the test database. | Check the number; for live data set a production key and `REGON_ENV=prod`. |
 | "NIP … has an invalid checksum" (or REGON) | A mistyped identifier, caught before any request is sent. | Correct the number. |
 | "GUS rejected the API key" | Wrong key, or a key used against the wrong environment. | The test key needs `REGON_ENV=test`; a production key needs `prod`. |
-| "GUS rejected the USER_KEY sent in the X-Api-Key header" | The key you entered for the hosted server is wrong or not a production key. | Re-enter the key from GUS in the connector settings. |
+| "GUS no longer accepts the API key you signed in with" | The key was withdrawn by GUS, or you signed in with a wrong key. | Disconnect and reconnect the connector, then sign in with a valid key. |
 | "Could not reach the GUS REGON service" | GUS outage or maintenance, or no network. | Retry in a minute. |
-| HTTP 421 "Invalid Host header" | HTTP mode reached by a public hostname without `--public`. | Start the server with `--public`. |
+| HTTP 421 "Invalid Host header" | A loopback `--public-url` reached through another hostname. | Set `--public-url` to the public HTTPS URL. |
 
 Still stuck? See [support](SECURITY.md). How data is handled:
 [privacy policy](PRIVACY.md).

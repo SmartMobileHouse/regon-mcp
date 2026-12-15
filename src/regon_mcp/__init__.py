@@ -1,6 +1,6 @@
 """regon-mcp — an MCP server for the Polish GUS REGON business register (BIR1)."""
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 import os as _os
 

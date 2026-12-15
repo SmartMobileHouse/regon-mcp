@@ -1,6 +1,6 @@
 # Privacy policy for regon-mcp
 
-_Last updated: 11 December 2026_
+_Last updated: 15 December 2026_
 
 regon-mcp is an open-source connector that lets an AI assistant look up
 businesses in REGON, the public register of Polish business entities kept by
@@ -20,14 +20,23 @@ of a report, together with the technical details every web request carries
 files, your Claude account details or any memory of earlier chats, and it does
 not ask for them.
 
-The hosted server has no sign-in. It does not know who you are and sets no
-cookies.
+The hosted server has no user accounts. It does not know who you are and
+sets no cookies.
 
-**Your GUS key.** If you add your own GUS key to the connector, Claude sends
-it to the hosted server in a request header with each call. The server uses it
-to open a session with GUS for that one call, asks GUS to close the session,
-and discards the key. It is **never stored, logged or cached**, never included
-in a response, and sent nowhere except directly to GUS.
+**Your GUS key.** To connect, you sign in with your own GUS API key on a page
+served by the hosted server. The key is checked with GUS once, then sealed
+(encrypted, so only the hosted server can read it) into the sign-in tokens
+that the app you connect, such as Claude, keeps for you. With each call the
+app sends the token back; the server opens it, uses the key to open a session
+with GUS for that one call, asks GUS to close the session, and discards it.
+The server itself **never stores, logs or caches** your key, never includes it
+in a response, and sends it nowhere except directly to GUS.
+
+The tokens expire: an access token after one hour, the token that renews it
+30 days after it was last used, and every sign-in 90 days after you entered
+your key. Disconnecting the connector removes them from
+the app. Because the server keeps no record of tokens it cannot cancel one
+early, but it can cancel all of them at once by changing its encryption key.
 
 ## What it does with them
 
@@ -53,9 +62,11 @@ fails because the service is unavailable, the web server records an error
 entry with the time and a shortened IP address (its last part removed), never
 your GUS key or what you looked up.
 
-To stop one caller from crowding out the others, the server holds the IP
-address of recent callers in memory for a short time, normally under half a
-minute after their last request. It is never written to disk.
+To stop one user from crowding out the others, the server keeps in memory,
+for a short time (normally under half a minute after the last request), a
+fingerprint of each recent user's GUS key (a one-way hash, from which the key
+cannot be recovered) and the IP address of recent sign-in attempts. Neither is
+written to disk.
 
 ## Personal data in the register
 

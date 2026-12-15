@@ -1,6 +1,6 @@
 [project]
 name = "regon-mcp"
-version = "0.3.1"
+version = "0.4.0"
 description = "Model Context Protocol server for the Polish GUS REGON business register (BIR1 API)."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,6 +29,8 @@ dependencies = [
   "mcp>=2.3.0,<3",
   "httpx>=0.27",
   "defusedxml>=0.7",
+  # Seals sign-in tokens (Fernet) for the hosted server.
+  "cryptography>=44",
 ]
 
 [project.urls]

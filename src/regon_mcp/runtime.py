@@ -41,10 +41,12 @@ class Runtime:
         config: Optional[RegonConfig] = None,
         throttle: Optional[Throttle] = None,
         behind_proxy: bool = False,
+        auth=None,
     ):
         self._config = config
         self.throttle = throttle  # None: no admission control (stdio)
         self.behind_proxy = behind_proxy  # trust X-Forwarded-For from our own proxy
+        self.auth = auth  # oauth.GusKeyProvider when callers sign in (HTTP)
         self._client: Optional[RegonClient] = None
         self._lock = threading.Lock()
 

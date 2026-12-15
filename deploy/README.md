@@ -22,24 +22,43 @@ container; Caddy terminates HTTPS and forwards `POST /regon` to it.
        external: true
    ```
 
-3. Add both parts of [`Caddyfile.snippet`](Caddyfile.snippet) to the
+3. Create `deploy/.env` next to the Compose file, readable only by you:
+
+   ```bash
+   cat > deploy/.env <<EOF
+   REGON_PUBLIC_URL=https://mcp.example.com/regon
+   REGON_TOKEN_SECRET=$(python3 -c 'import base64,os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())')
+   EOF
+   chmod 600 deploy/.env
+   ```
+
+   The secret seals every sign-in token. Keep it out of git and backups you
+   share. Changing it signs every user out; losing it does the same, and
+   nothing else.
+
+4. Add both parts of [`Caddyfile.snippet`](Caddyfile.snippet) to the
    Caddyfile. The global options block matters: without it Caddy can write a
    caller's GUS key to its error log.
 
-4. Point DNS for the hostname at the server, then start everything:
+5. Point DNS for the hostname at the server, then start everything:
 
    ```bash
    docker compose -f deploy/docker-compose.yml up -d --build
    docker compose up -d caddy        # in Caddy's own project, to join the network and reload
    ```
 
-5. Check it:
+6. Check it. Without a sign-in the server must answer `401` and point to its
+   sign-in metadata, which must load:
 
    ```bash
-   curl -s https://mcp.example.com/regon \
+   curl -si https://mcp.example.com/regon -X POST \
      -H 'Content-Type: application/json' -H 'Accept: application/json, text/event-stream' \
-     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+     -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | grep -i -E '^HTTP|www-authenticate'
+   curl -s https://mcp.example.com/.well-known/oauth-authorization-server/regon
    ```
+
+   Then add `https://mcp.example.com/regon` as a custom connector in Claude
+   with no request headers; Claude opens the sign-in page.
 
 ## What is and is not protected
 

@@ -98,30 +98,19 @@ def test_bulk_limit_error_names_the_limit():
         server.search_bulk(["5261040828"] * 21, "nip")
 
 
-class _Ctx:
-    def __init__(self, headers):
-        self.headers = headers
-
-
-def test_malformed_caller_key_is_rejected_without_echo():
-    with pytest.raises(ToolError) as info:
-        server.search_by_nip("5261040828", ctx=_Ctx({"x-api-key": "not a key!"}))
-    assert "not a key!" not in str(info.value)
-
-
 def test_context_is_not_exposed_as_a_tool_argument():
     for tool in asyncio.run(server.mcp.list_tools()):
         assert "ctx" not in tool.input_schema["properties"], tool.name
 
 
-def test_blank_caller_key_is_an_error_not_a_fallback():
-    with pytest.raises(ToolError, match="X-Api-Key"):
-        server.search_by_nip("5261040828", ctx=_Ctx({"x-api-key": "   "}))
-
-
 @pytest.mark.parametrize(
     "argv",
-    [["--transport", "bogus"], ["--transport", "streamable-http", "--path", "regon"]],
+    [
+        ["--transport", "bogus"],
+        ["--transport", "streamable-http"],  # no public URL
+        ["--transport", "streamable-http", "--public-url", "http://mcp.example.com/regon"],  # not https
+        ["--transport", "streamable-http", "--public-url", "https://mcp.example.com"],  # no path
+    ],
 )
 def test_bad_cli_values_are_rejected(argv):
     with pytest.raises(SystemExit):
@@ -131,7 +120,15 @@ def test_bad_cli_values_are_rejected(argv):
 def test_stdio_is_the_default_and_ignores_http_options():
     args = cli.parse_args([])
     assert args.transport == "stdio"
-    assert (args.host, args.port, args.path) == ("127.0.0.1", 8000, "/mcp")
+    assert (args.host, args.port) == ("127.0.0.1", 8000)
+
+
+def test_http_needs_a_token_secret(monkeypatch):
+    monkeypatch.delenv("REGON_TOKEN_SECRET", raising=False)
+    with pytest.raises(ValueError, match="REGON_TOKEN_SECRET"):
+        cli.build_http_app(public_url="https://mcp.example.com/regon")
+    with pytest.raises(ValueError, match="not a valid key"):
+        cli.build_http_app(public_url="https://mcp.example.com/regon", secret="too-short")
 
 
 @pytest.mark.parametrize("id_type", ["regon9", "REGON9"])

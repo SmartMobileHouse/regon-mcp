@@ -4,15 +4,15 @@
 # 1. Global options block: must be the first thing in the Caddyfile.
 #
 # Caddy writes an error entry, including the request headers, whenever a
-# proxied request fails (for example while the backend restarts). It redacts
-# Authorization and Cookie on its own, but not custom headers, so without this
-# a caller's GUS key would land in the log. IPs are truncated as well.
+# proxied request fails (for example while the backend restarts). Sign-in
+# tokens travel in the Authorization header; Caddy redacts it by default, and
+# this removes it outright. IPs are truncated as well.
 {
 	log {
 		format filter {
 			wrap json
 			fields {
-				request>headers>X-Api-Key delete
+				request>headers>Authorization delete
 				request>remote_ip ip_mask {
 					ipv4 24
 					ipv6 48
@@ -28,10 +28,11 @@
 
 # 2. Site block. No `log` directive on purpose: no access log is kept.
 mcp.example.com {
-	# Only what the server uses: POST to the exact path, small bodies.
+	# Only what the server uses: the MCP endpoint, its sign-in pages and its
+	# OAuth discovery documents. Small bodies.
 	@regon {
-		path /regon
-		method POST
+		path /regon /regon/sign-in /regon/authorize /regon/token /regon/register
+		path /.well-known/oauth-protected-resource/regon /.well-known/oauth-authorization-server/regon
 	}
 	handle @regon {
 		request_body {

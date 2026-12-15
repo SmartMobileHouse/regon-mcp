@@ -30,7 +30,7 @@ import re
 import secrets
 import time
 from typing import Optional
-from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.parse import parse_qs, quote, urlencode, urlparse
 
 import anyio
 from cryptography.fernet import Fernet, InvalidToken
@@ -78,6 +78,8 @@ _PUBLIC_PATH = re.compile(r"\A(/[A-Za-z0-9_-]+)+\Z")
 _MAX_SIGN_INS = 100_000
 # Query names the server adds to a redirect; a client's own may not reuse them.
 _RESPONSE_PARAMS = {"code", "state", "error", "error_description", "error_uri", "iss"}
+# Characters Starlette's RedirectResponse leaves unencoded in a Location header.
+_LOCATION_SAFE = ":/%#?=@[]!$&'()*+,;"
 
 
 def _valid_challenge(challenge: str) -> bool:
@@ -102,8 +104,10 @@ def redirect_allowed(uri: str) -> bool:
         and (parsed.hostname or "") in _LOOPBACK_HOSTS
         and not parsed.fragment
         and not (set(parse_qs(parsed.query, keep_blank_values=True)) & _RESPONSE_PARAMS)
-        # Only a query the SDK passes back unchanged when it adds the code.
+        # Only a URI that reaches the client byte for byte: the SDK rebuilds
+        # the query and Starlette percent-encodes the Location header.
         and construct_redirect_uri(uri) == uri
+        and quote(uri, safe=_LOCATION_SAFE) == uri
         and parsed.username is None
         and parsed.password is None
     )
@@ -230,10 +234,13 @@ class GusKeyProvider:
     def _sweep(self, now: float, full: bool = False) -> None:
         """Forget spent codes and sign-ins whose refresh token has expired.
         Runs at most once a minute, or every 5 seconds while the table is full."""
-        if now < (self._last_sweep + 5 if full else self._next_sweep):
+        # Pacing uses the monotonic clock, so a wall-clock jump cannot trigger
+        # extra full scans; expiry comparisons use wall-clock ``now``.
+        tick = time.monotonic()
+        if tick < (self._last_sweep + 5 if full else self._next_sweep):
             return
-        self._last_sweep = now
-        self._next_sweep = now + 60
+        self._last_sweep = tick
+        self._next_sweep = tick + 60
         self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
         self._sign_ins = {i: v for i, v in self._sign_ins.items() if v[1] > now}
 

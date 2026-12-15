@@ -750,6 +750,8 @@ def test_loopback_redirect_query_may_not_reuse_oauth_names(gus):
         # A query the SDK would rewrite when adding the code is refused.
         assert _register(http, "http://localhost:5000/cb?listener=1&mode=").status_code == 400
         assert _register(http, "http://localhost:5000/cb?a=1&a=2").status_code == 201  # kept as is
+        # A path Starlette would percent-encode in the Location header is refused.
+        assert _register(http, "http://localhost:5000/cb|name").status_code == 400
         for name in ("code", "state", "error", "iss"):
             assert _register(http, f"http://localhost:5000/cb?{name}=1").status_code == 400, name
 
@@ -852,4 +854,10 @@ def test_refusals_at_capacity_do_not_rescan_the_table_each_time(gus, monkeypatch
         for _ in range(50):
             with pytest.raises(oauth.TokenError):
                 provider._make_room(time.time())
+        assert len(scans) <= 1
+        # A wall-clock jump does not buy another scan.
+        real_time = time.time
+        monkeypatch.setattr(oauth.time, "time", lambda: real_time() + 30)
+        with pytest.raises(oauth.TokenError):
+            provider._make_room(oauth.time.time())
         assert len(scans) <= 1

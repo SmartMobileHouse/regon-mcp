@@ -84,7 +84,8 @@ def _http(public_url=PUBLIC_URL, behind_proxy=False, secret=None, **limits):
 
 
 def _mint(provider, key):
-    return provider._tokens("test-client", key, [], int(time.time()), "sign-in-id", 0)
+    tokens, _ = provider._tokens("test-client", key, [], int(time.time()), "sign-in-id", 0)
+    return tokens
 
 
 def _bearer(key):
@@ -620,7 +621,7 @@ def test_public_url_has_one_canonical_spelling(gus):
             "/regon/authorize",
             params={
                 "response_type": "code", "client_id": client_id, "redirect_uri": CALLBACK,
-                "code_challenge": "A" * 43, "code_challenge_method": "S256",
+                "code_challenge": "A" * 42 + "E", "code_challenge_method": "S256",
                 "resource": "https://mcp.example.com/regon",
             },
             follow_redirects=False,
@@ -654,3 +655,133 @@ def test_server_remembers_one_entry_per_sign_in_however_often_refreshed(gus):
                 data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client_id},
             ).json()["refresh_token"]
         assert len(runtime.current().auth._sign_ins) == 1
+
+
+# ---- third review round --------------------------------------------------------
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://mcp.example.com/regon/..",
+        "https://mcp.example.com/regon%20mcp",
+        "https://mcp.example.com/regon;v1",
+        "https://user:pw@mcp.example.com/regon",
+        "http://mcp.example.com/regon",
+        "https://mcp.example.com/",
+    ],
+)
+def test_unservable_public_urls_are_refused_at_startup(url):
+    with pytest.raises(ValueError):
+        oauth.public_url(url)
+    with pytest.raises(SystemExit):
+        cli.parse_args(["--transport", "streamable-http", "--public-url", url])
+
+
+@pytest.mark.parametrize(
+    "challenge",
+    ["A" * 42 + "B", "short", "A" * 42 + "=", "*" * 43],  # "...B" leaves non-zero spare bits
+)
+def test_only_canonical_s256_challenges_reach_sign_in(gus, challenge):
+    with _http() as http:
+        client_id = _register(http).json()["client_id"]
+        response = http.get(
+            "/regon/authorize",
+            params={
+                "response_type": "code", "client_id": client_id, "redirect_uri": CALLBACK,
+                "code_challenge": challenge, "code_challenge_method": "S256",
+            },
+            follow_redirects=False,
+        )
+    assert "error=invalid_request" in response.headers["location"]
+
+
+@pytest.mark.parametrize("state", ["é" * 200, "x" * 257, "line\nbreak"])
+def test_state_must_be_short_printable_ascii(gus, state):
+    with _http() as http:
+        client_id = _register(http).json()["client_id"]
+        response = http.get(
+            "/regon/authorize",
+            params={
+                "response_type": "code", "client_id": client_id, "redirect_uri": CALLBACK,
+                "code_challenge": "A" * 42 + "E", "code_challenge_method": "S256", "state": state,
+            },
+            follow_redirects=False,
+        )
+    assert "error=invalid_request" in response.headers["location"]
+
+
+def test_largest_allowed_sign_in_request_fits_the_form_limit(gus):
+    with _http() as http:
+        client_id = _register(http, "http://localhost:65535/" + "c" * 480).json()["client_id"]
+        response = http.get(
+            "/regon/authorize",
+            params={
+                "response_type": "code", "client_id": client_id,
+                "redirect_uri": "http://localhost:65535/" + "c" * 480,
+                "code_challenge": "A" * 42 + "E", "code_challenge_method": "S256", "state": "s" * 256,
+            },
+            follow_redirects=False,
+        )
+        request = parse_qs(urlparse(response.headers["location"]).query)["request"][0]
+        submitted = _submit_key(http, request, "notarealkey12345")
+    assert "GUS did not accept" in submitted.text  # read and processed, not refused as too large
+
+
+def test_repeated_grant_types_do_not_inflate_the_client_id(gus):
+    with _http() as http:
+        response = http.post(
+            "/regon/register",
+            json={
+                "redirect_uris": [CALLBACK],
+                "grant_types": ["authorization_code"] * 400 + ["refresh_token"] * 400,
+                "response_types": ["code"],
+            },
+        ).json()
+    assert response["grant_types"] == ["authorization_code", "refresh_token"]
+    assert len(response["client_id"]) < 1000
+
+
+def test_loopback_redirects_with_a_query_are_refused(gus):
+    with _http() as http:
+        assert _register(http, "http://localhost:5000/cb?listener=1").status_code == 400
+
+
+def test_metadata_answers_browser_preflight_and_only_get(gus):
+    with _http() as http:
+        preflight = http.options(
+            "/.well-known/oauth-authorization-server/regon",
+            headers={
+                "Origin": "https://inspector.example",
+                "Access-Control-Request-Method": "GET",
+                "Access-Control-Request-Headers": "mcp-protocol-version",
+            },
+        )
+        post = http.post("/.well-known/oauth-authorization-server/regon")
+    assert preflight.status_code in (200, 204)
+    assert "mcp-protocol-version" in preflight.headers.get("access-control-allow-headers", "").lower()
+    assert post.status_code == 405
+
+
+def test_tokens_never_outlive_the_sign_in_cap(gus, monkeypatch):
+    with _http() as http:
+        provider = runtime.current().auth
+        signed_in_at = int(time.time()) - oauth.MAX_SIGN_IN_AGE + 10  # ten seconds left
+        tokens, _ = provider._tokens("c", USER_KEY, [], signed_in_at, "sid", 0)
+        real_time = time.time
+        monkeypatch.setattr(oauth.time, "time", lambda: real_time() + 11)
+        assert provider.key_for(tokens.access_token) is None
+
+
+def test_ended_sign_ins_are_forgotten_and_the_table_is_capped(gus, monkeypatch):
+    monkeypatch.setattr(oauth, "_MAX_SIGN_INS", 3)
+    with _http() as http:
+        provider = runtime.current().auth
+        for i in range(5):
+            provider._remember(f"sid{i}", 0, int(time.time()) + 3600)
+            provider._sweep(time.time())
+        assert len(provider._sign_ins) <= 3
+        assert "sid4" in provider._sign_ins  # the newest are kept
+        provider._remember("old", 0, int(time.time()) - 1)  # its refresh token has expired
+        provider._next_sweep = 0
+        provider._sweep(time.time())
+        assert "old" not in provider._sign_ins

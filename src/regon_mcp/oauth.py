@@ -22,6 +22,7 @@ Consequences of being stateless, accepted on purpose:
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import html
 import json
@@ -68,8 +69,22 @@ _EXACT_REDIRECTS = {"https://claude.ai/api/mcp/auth_callback"}
 _LOOPBACK_HOSTS = {"localhost", "127.0.0.1"}
 _MAX_REDIRECTS = 5
 _MAX_URI = 512
-_MAX_STATE = 512
-_PKCE_CHALLENGE = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")  # base64url SHA-256, unpadded
+_MAX_CLIENT_ID = 2048
+_STATE = re.compile(r"\A[\x20-\x7e]{0,256}\Z")  # RFC 6749 VSCHAR, bounded
+_PUBLIC_PATH = re.compile(r"\A(/[A-Za-z0-9_-]+)+\Z")
+# Remembered sign-ins (one small entry each); past this the oldest are dropped.
+_MAX_SIGN_INS = 100_000
+
+
+def _valid_challenge(challenge: str) -> bool:
+    """An S256 challenge: the canonical unpadded base64url of 32 bytes."""
+    if len(challenge) != 43:
+        return False
+    try:
+        raw = base64.urlsafe_b64decode(challenge + "=")
+    except (ValueError, TypeError):
+        return False
+    return len(raw) == 32 and base64.urlsafe_b64encode(raw).decode().rstrip("=") == challenge
 
 
 def redirect_allowed(uri: str) -> bool:
@@ -82,6 +97,7 @@ def redirect_allowed(uri: str) -> bool:
         parsed.scheme == "http"
         and (parsed.hostname or "") in _LOOPBACK_HOSTS
         and not parsed.fragment
+        and not parsed.query  # the SDK would drop it when adding the code
         and parsed.username is None
         and parsed.password is None
     )
@@ -90,6 +106,23 @@ def redirect_allowed(uri: str) -> bool:
 def canonical_url(url: str) -> str:
     """One spelling per URL: lower-case host, no default port, no trailing slash."""
     return str(AnyHttpUrl(url)).rstrip("/")
+
+
+def public_url(url: str) -> str:
+    """The canonical public URL, or ValueError if it cannot be served as given."""
+    canonical = canonical_url(url)
+    parsed = urlparse(canonical)
+    loopback = parsed.hostname in ("localhost", "127.0.0.1", "::1")
+    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
+        raise ValueError(f"must be an https:// URL; got {url!r}")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment or parsed.params:
+        raise ValueError(f"must have no credentials, query or fragment; got {url!r}")
+    if not _PUBLIC_PATH.match(parsed.path):
+        raise ValueError(
+            "must end in a path of letters, digits, '-' and '_', "
+            f"e.g. https://mcp.example.com/regon; got {url!r}"
+        )
+    return canonical
 
 
 def key_environment(key: str) -> str:
@@ -122,10 +155,10 @@ class Sealer:
                 'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"'
             ) from None
 
-    def seal(self, kind: str, payload: dict, ttl: Optional[int]) -> str:
+    def seal(self, kind: str, payload: dict, expires_at: Optional[int]) -> str:
         body = {"kind": kind, **payload}
-        if ttl is not None:
-            body["exp"] = int(time.time()) + ttl
+        if expires_at is not None:
+            body["exp"] = int(expires_at)
         return self._fernet.encrypt(json.dumps(body, separators=(",", ":")).encode()).decode()
 
     def open(self, kind: str, sealed: str) -> Optional[dict]:
@@ -136,7 +169,7 @@ class Sealer:
             return None
         if not isinstance(body, dict) or body.get("kind") != kind:
             return None
-        if "exp" in body and body["exp"] < time.time():
+        if "exp" in body and body["exp"] <= time.time():
             return None
         return body
 
@@ -168,20 +201,30 @@ class GusKeyProvider:
 
     # Every sealed value names this server, so a value made by another
     # deployment that happens to share the secret is refused here.
-    def _seal(self, kind: str, payload: dict, ttl: Optional[int]) -> str:
-        return self._sealer.seal(kind, {**payload, "aud": self.public_url}, ttl)
+    def _seal(self, kind: str, payload: dict, expires_at: Optional[int]) -> str:
+        return self._sealer.seal(kind, {**payload, "aud": self.public_url}, expires_at)
 
     def _open(self, kind: str, sealed: str) -> Optional[dict]:
         body = self._sealer.open(kind, sealed)
         return body if body is not None and body.get("aud") == self.public_url else None
 
     def _sweep(self, now: float) -> None:
-        """Forget spent codes and ended sign-ins, at most once a minute."""
-        if now < self._next_sweep:
-            return
-        self._next_sweep = now + 60
-        self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
-        self._sign_ins = {i: v for i, v in self._sign_ins.items() if v[1] > now}
+        """Forget spent codes and sign-ins whose refresh token has expired.
+
+        Runs at most once a minute. If the table is still over its cap, the
+        oldest sign-ins are dropped; a refresh token of a dropped sign-in is
+        then accepted once more, as after a restart.
+        """
+        if now >= self._next_sweep:
+            self._next_sweep = now + 60
+            self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
+            self._sign_ins = {i: v for i, v in self._sign_ins.items() if v[1] > now}
+        while len(self._sign_ins) >= _MAX_SIGN_INS:
+            self._sign_ins.pop(next(iter(self._sign_ins)))
+
+    def _remember(self, sign_in_id: str, generation: int, refresh_expires_at: int) -> None:
+        self._sign_ins.pop(sign_in_id, None)  # re-insert: newest last, oldest first
+        self._sign_ins[sign_in_id] = (generation, refresh_expires_at)
 
     # ---- clients (RFC 7591 dynamic registration) ---------------------------
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
@@ -200,7 +243,7 @@ class GusKeyProvider:
         client_info.client_secret_expires_at = None
         client_info.client_name = (client_info.client_name or "")[:80] or None
         client_info.grant_types = [
-            g for g in client_info.grant_types if g in ("authorization_code", "refresh_token")
+            g for g in ("authorization_code", "refresh_token") if g in client_info.grant_types
         ]
         client_info.response_types = ["code"]
         # The client id *is* the sealed registration, holding only what is
@@ -211,7 +254,10 @@ class GusKeyProvider:
             "grants": client_info.grant_types,
             "issued": client_info.client_id_issued_at,
         }
-        client_info.client_id = self._seal("client", record, ttl=None)
+        client_id = self._seal("client", record, expires_at=None)
+        if len(client_id) > _MAX_CLIENT_ID:
+            raise RegistrationError("invalid_client_metadata", "Registration is too large.")
+        client_info.client_id = client_id
 
     async def get_client(self, client_id: str) -> Optional[OAuthClientInformationFull]:
         record = self._open("client", client_id)
@@ -236,10 +282,10 @@ class GusKeyProvider:
                 resource = None
             if resource != self.public_url:
                 raise AuthorizeError("invalid_target", "This server issues tokens only for itself.")
-        if not _PKCE_CHALLENGE.match(params.code_challenge):
+        if not _valid_challenge(params.code_challenge):
             raise AuthorizeError("invalid_request", "code_challenge must be an S256 PKCE challenge.")
-        if params.state is not None and len(params.state) > _MAX_STATE:
-            raise AuthorizeError("invalid_request", "state is too long.")
+        if params.state is not None and not _STATE.match(params.state):
+            raise AuthorizeError("invalid_request", "state must be at most 256 printable ASCII characters.")
         pending = {
             "client": _digest(client.client_id),
             "client_name": client.client_name or "",
@@ -249,7 +295,7 @@ class GusKeyProvider:
             "state": params.state,
             "scopes": params.scopes or [],
         }
-        request = self._seal("pending", pending, SIGN_IN_TTL)
+        request = self._seal("pending", pending, int(time.time()) + SIGN_IN_TTL)
         return f"{self.public_url}/sign-in?{urlencode({'request': request})}"
 
     def open_pending(self, request: str) -> Optional[dict]:
@@ -261,7 +307,7 @@ class GusKeyProvider:
         code = self._seal(
             "code",
             {**fields, "key": gus_key, "jti": secrets.token_urlsafe(16), "since": int(time.time())},
-            CODE_TTL,
+            int(time.time()) + CODE_TTL,
         )
         return construct_redirect_uri(pending["redirect_uri"], code=code, state=pending["state"])
 
@@ -294,27 +340,32 @@ class GusKeyProvider:
         self._sweep(now)
         self._used_codes[authorization_code.jti] = authorization_code.expires_at
         sign_in_id = secrets.token_urlsafe(12)
-        since = authorization_code.signed_in_at
-        self._sign_ins[sign_in_id] = (0, since + MAX_SIGN_IN_AGE)
-        return self._tokens(
+        tokens, refresh_expires_at = self._tokens(
             client.client_id, authorization_code.gus_key, authorization_code.scopes,
-            since, sign_in_id, 0,
+            authorization_code.signed_in_at, sign_in_id, 0,
         )
+        self._remember(sign_in_id, 0, refresh_expires_at)
+        return tokens
 
     # ---- tokens ------------------------------------------------------------
     def _tokens(
         self, client_id: str, gus_key: str, scopes: list[str],
         signed_in_at: int, sign_in_id: str, generation: int,
-    ) -> OAuthToken:
+    ) -> tuple[OAuthToken, int]:
+        """A new token pair, and when its refresh token expires."""
+        now = int(time.time())
+        ends = signed_in_at + MAX_SIGN_IN_AGE  # read the clock once, cap both tokens
+        access_expires_at = min(now + ACCESS_TTL, ends)
+        refresh_expires_at = min(now + REFRESH_TTL, ends)
         payload = {"client": _digest(client_id), "key": gus_key, "scopes": scopes}
-        remaining = signed_in_at + MAX_SIGN_IN_AGE - int(time.time())
         refresh = {**payload, "since": signed_in_at, "sid": sign_in_id, "gen": generation}
-        return OAuthToken(
-            access_token=self._seal("access", payload, min(ACCESS_TTL, remaining)),
-            expires_in=min(ACCESS_TTL, remaining),
-            refresh_token=self._seal("refresh", refresh, min(REFRESH_TTL, remaining)),
+        tokens = OAuthToken(
+            access_token=self._seal("access", payload, access_expires_at),
+            expires_in=max(access_expires_at - now, 0),
+            refresh_token=self._seal("refresh", refresh, refresh_expires_at),
             scope=" ".join(scopes) or None,
         )
+        return tokens, refresh_expires_at
 
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
@@ -344,13 +395,12 @@ class GusKeyProvider:
     ) -> OAuthToken:
         self._sweep(time.time())
         generation = refresh_token.generation + 1
-        self._sign_ins[refresh_token.sign_in_id] = (
-            generation, refresh_token.signed_in_at + MAX_SIGN_IN_AGE,
-        )
-        return self._tokens(
+        tokens, refresh_expires_at = self._tokens(
             client.client_id, refresh_token.gus_key, scopes or refresh_token.scopes,
             refresh_token.signed_in_at, refresh_token.sign_in_id, generation,
         )
+        self._remember(refresh_token.sign_in_id, generation, refresh_expires_at)
+        return tokens
 
     async def load_access_token(self, token: str) -> Optional[AccessToken]:
         body = self._open("access", token)
@@ -458,7 +508,10 @@ async def _read_form(request: Request) -> Optional[dict]:
         if len(body) > _MAX_FORM_BYTES:
             return None
     try:
-        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=2, strict_parsing=True)
+        fields = parse_qs(
+            body.decode("ascii"), keep_blank_values=True, strict_parsing=True,
+            max_num_fields=2, encoding="utf-8", errors="strict",
+        )
     except (UnicodeDecodeError, ValueError):
         return None
     if set(fields) != {"request", "api_key"} or any(len(v) != 1 for v in fields.values()):

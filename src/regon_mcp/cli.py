@@ -8,22 +8,25 @@ import os
 from typing import Optional
 from urllib.parse import urlparse
 
-from mcp.server.auth.routes import build_metadata
+from mcp.server.auth.handlers.metadata import MetadataHandler
+from mcp.server.auth.routes import build_metadata, cors_middleware
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import JSONResponse, Response
+from starlette.responses import Response
+from starlette.routing import Route
 
 from . import runtime
 from .client import RegonConfig
 from .guard import address_of
-from .oauth import GusKeyProvider, Sealer, canonical_url, sign_in_endpoint
+from . import oauth
+from .oauth import GusKeyProvider, Sealer, sign_in_endpoint
 from .server import create_server, mcp
 from .throttle import Throttle
 
 # A tool call is a few hundred bytes; nothing legitimate comes close to this.
 _MAX_REQUEST_BYTES = 64 * 1024
 
-_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+_LOOPBACK = {"localhost", "127.0.0.1", "::1"}  # loopback URLs keep the Host check
 _LOCALHOST_ONLY = TransportSecuritySettings(
     enable_dns_rebinding_protection=True,
     allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*"],
@@ -35,15 +38,10 @@ _DOCS = "https://github.com/SmartMobileHouse/regon-mcp#readme"
 
 
 def _public_url(value: str) -> str:
-    parsed = urlparse(value)
-    loopback = parsed.hostname in _LOOPBACK
-    if parsed.scheme != "https" and not (parsed.scheme == "http" and loopback):
-        raise argparse.ArgumentTypeError(f"must be an https:// URL; got {value!r}")
-    if parsed.path in ("", "/") or parsed.query or parsed.fragment:
-        raise argparse.ArgumentTypeError(
-            f"must be the full endpoint URL with a path, e.g. https://mcp.example.com/regon; got {value!r}"
-        )
-    return canonical_url(value)
+    try:
+        return oauth.public_url(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -88,9 +86,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return args
 
 
-def _metadata(auth: AuthSettings) -> JSONResponse:
-    """RFC 8414 metadata as the SDK builds it, except that it advertises the
-    one client authentication this server offers: none (public clients)."""
+def _metadata_route(path: str, auth: AuthSettings) -> Route:
+    """RFC 8414 metadata as the SDK builds and serves it (GET/OPTIONS, CORS),
+    except that it advertises the one client authentication this server
+    offers: none (public clients)."""
     metadata = build_metadata(
         auth.issuer_url,
         auth.service_documentation_url,
@@ -98,9 +97,10 @@ def _metadata(auth: AuthSettings) -> JSONResponse:
         RevocationOptions(),
     )
     metadata.token_endpoint_auth_methods_supported = ["none"]
-    return JSONResponse(
-        metadata.model_dump(mode="json", exclude_none=True),
-        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600"},
+    return Route(
+        path,
+        endpoint=cors_middleware(MetadataHandler(metadata).handle, ["GET", "OPTIONS"]),
+        methods=["GET", "OPTIONS"],
     )
 
 
@@ -116,13 +116,13 @@ def _serve_auth_under(app, prefix: str, auth: AuthSettings):
     public = {prefix + path: path for path in internal}
     metadata_path = f"/.well-known/oauth-authorization-server{prefix}"
     hidden = set(public.values()) | {"/.well-known/oauth-authorization-server"}
-    metadata = _metadata(auth)
+    metadata = _metadata_route(metadata_path, auth)
 
     async def routed(scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"]
             if path == metadata_path:
-                await metadata(scope, receive, send)
+                await metadata.handle(scope, receive, send)
                 return
             if path in public:
                 scope = {**scope, "path": public[path], "raw_path": public[path].encode()}
@@ -152,7 +152,7 @@ def build_http_app(
             "REGON_TOKEN_SECRET must be set for streamable-http. Generate one with: "
             'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"'
         )
-    public_url = canonical_url(public_url)
+    public_url = oauth.public_url(public_url)
     provider = GusKeyProvider(Sealer(secret), public_url)
     timeout = runtime.load_config().timeout  # fail at startup if the environment is bad
     runtime.use(
@@ -209,6 +209,11 @@ def main(argv: Optional[list[str]] = None) -> None:
             logging.getLogger(name).setLevel(logging.WARNING)
         # A connection cap, so a flood of open sockets is refused (503)
         # before it can exhaust the process.
-        uvicorn.run(app, host=args.host, port=args.port, access_log=False, limit_concurrency=100)
+        # proxy_headers=False: whether to trust X-Forwarded-For is decided by
+        # --behind-proxy alone, not by uvicorn's own defaults.
+        uvicorn.run(
+            app, host=args.host, port=args.port, access_log=False,
+            limit_concurrency=100, proxy_headers=False,
+        )
     finally:
         runtime.current().close()

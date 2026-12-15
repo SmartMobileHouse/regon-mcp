@@ -13,7 +13,8 @@ in-memory list of codes already exchanged, so each code works once.
 
 Consequences of being stateless, accepted on purpose:
 - A token cannot be revoked individually. Tokens expire (access: 1 hour,
-  refresh: 30 days, renewed on use); rotating REGON_TOKEN_SECRET revokes all.
+  refresh: 30 days, renewed on use, and never beyond 90 days after the
+  sign-in); rotating REGON_TOKEN_SECRET revokes all.
 - A replaced refresh token stays valid until it expires.
 """
 
@@ -49,6 +50,9 @@ from .errors import RegonAuthError, RegonError
 
 ACCESS_TTL = 60 * 60
 REFRESH_TTL = 30 * 24 * 60 * 60
+# However often it is refreshed, a sign-in ends this long after the key was
+# entered, so a stolen refresh token cannot be kept alive for ever.
+MAX_SIGN_IN_AGE = 90 * 24 * 60 * 60
 CODE_TTL = 2 * 60
 SIGN_IN_TTL = 15 * 60
 
@@ -118,6 +122,7 @@ class _Code(AuthorizationCode):
 
 class _Refresh(RefreshToken):
     gus_key: str = Field(repr=False)
+    signed_in_at: int
 
 
 class GusKeyProvider:
@@ -202,15 +207,22 @@ class GusKeyProvider:
         now = time.time()
         self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
         self._used_codes[authorization_code.jti] = authorization_code.expires_at
-        return self._tokens(client.client_id, authorization_code.gus_key, authorization_code.scopes)
+        return self._tokens(
+            client.client_id, authorization_code.gus_key, authorization_code.scopes, int(now)
+        )
 
     # ---- tokens ------------------------------------------------------------
-    def _tokens(self, client_id: str, gus_key: str, scopes: list[str]) -> OAuthToken:
+    def _tokens(
+        self, client_id: str, gus_key: str, scopes: list[str], signed_in_at: int
+    ) -> OAuthToken:
         payload = {"client": _digest(client_id), "key": gus_key, "scopes": scopes}
+        remaining = signed_in_at + MAX_SIGN_IN_AGE - int(time.time())
         return OAuthToken(
-            access_token=self._sealer.seal("access", payload, ACCESS_TTL),
-            expires_in=ACCESS_TTL,
-            refresh_token=self._sealer.seal("refresh", payload, REFRESH_TTL),
+            access_token=self._sealer.seal("access", payload, min(ACCESS_TTL, remaining)),
+            expires_in=min(ACCESS_TTL, remaining),
+            refresh_token=self._sealer.seal(
+                "refresh", {**payload, "since": signed_in_at}, min(REFRESH_TTL, remaining)
+            ),
             scope=" ".join(scopes) or None,
         )
 
@@ -220,6 +232,8 @@ class GusKeyProvider:
         body = self._sealer.open("refresh", refresh_token)
         if body is None or body["client"] != _digest(client.client_id):
             return None
+        if body["since"] + MAX_SIGN_IN_AGE <= time.time():
+            return None
         return _Refresh(
             token=refresh_token,
             client_id=client.client_id,
@@ -227,12 +241,18 @@ class GusKeyProvider:
             expires_at=body["exp"],
             resource=self.public_url,
             gus_key=body["key"],
+            signed_in_at=body["since"],
         )
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: _Refresh, scopes: list[str]
     ) -> OAuthToken:
-        return self._tokens(client.client_id, refresh_token.gus_key, scopes or refresh_token.scopes)
+        return self._tokens(
+            client.client_id,
+            refresh_token.gus_key,
+            scopes or refresh_token.scopes,
+            refresh_token.signed_in_at,
+        )
 
     async def load_access_token(self, token: str) -> Optional[AccessToken]:
         body = self._sealer.open("access", token)

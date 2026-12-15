@@ -85,7 +85,7 @@ def _http(public_url=PUBLIC_URL, behind_proxy=False, **limits):
 
 def _bearer(key):
     """Headers carrying a valid access token for ``key``, minted directly."""
-    token = runtime.current().auth._tokens("test-client", key, []).access_token
+    token = runtime.current().auth._tokens("test-client", key, [], int(time.time())).access_token
     return {"Authorization": f"Bearer {token}"}
 
 
@@ -295,7 +295,7 @@ def test_invalid_tokens_are_refused(gus, monkeypatch, make_token):
             token = tokens["refresh_token"]
         elif make_token == "other_secret":
             other = oauth.GusKeyProvider(oauth.Sealer(Fernet.generate_key().decode()), PUBLIC_URL)
-            token = other._tokens("x", USER_KEY, []).access_token
+            token = other._tokens("x", USER_KEY, [], int(time.time())).access_token
         else:
             token = tokens["access_token"]
             real_time = time.time
@@ -303,6 +303,26 @@ def test_invalid_tokens_are_refused(gus, monkeypatch, make_token):
         response = _call(http, {"Authorization": f"Bearer {token}"})
     assert response.status_code == 401
     assert "DaneSzukajPodmioty" not in gus.actions(USER_KEY)
+
+
+def test_sign_in_ends_after_its_maximum_age_however_often_refreshed(gus, monkeypatch):
+    def refresh_at(http, client_id, refresh, days):
+        monkeypatch.setattr(oauth.time, "time", lambda: real_time() + days * 86400)
+        return http.post(
+            "/regon/token",
+            data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client_id},
+        )
+
+    real_time = time.time
+    with _http() as http:
+        client_id, tokens = _sign_in(http, USER_KEY)
+        refresh = tokens["refresh_token"]
+        for days in (25, 50, 75):  # each inside the previous token's 30-day window
+            response = refresh_at(http, client_id, refresh, days)
+            assert response.status_code == 200, (days, response.text)
+            refresh = response.json()["refresh_token"]
+        too_late = refresh_at(http, client_id, refresh, oauth.MAX_SIGN_IN_AGE / 86400 + 1)
+    assert too_late.json()["error"] == "invalid_grant"
 
 
 def test_expired_sign_in_link_shows_a_restart_page(gus, monkeypatch):

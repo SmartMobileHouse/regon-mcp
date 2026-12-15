@@ -143,7 +143,7 @@ with the key, runs the lookup and logs out. The public test key
 the connector out. The server never uses its own `REGON_API_KEY` over HTTP.
 
 Tokens last an hour and are renewed with a refresh token that lasts 30 days
-from its last use. Because nothing is stored, a single token cannot be revoked;
+from its last use; every sign-in ends 90 days after the key was entered. Because nothing is stored, a single token cannot be revoked;
 changing `REGON_TOKEN_SECRET` signs everyone out. Sign-in only redirects to
 Claude (`https://claude.ai/api/mcp/auth_callback`) or to a loopback address,
 so a sign-in link cannot hand a code to another site.

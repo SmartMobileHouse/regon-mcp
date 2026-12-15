@@ -33,7 +33,8 @@ The server itself **never stores, logs or caches** your key, never includes it
 in a response, and sends it nowhere except directly to GUS.
 
 The tokens expire: an access token after one hour, the token that renews it
-30 days after it was last used. Disconnecting the connector removes them from
+30 days after it was last used, and every sign-in 90 days after you entered
+your key. Disconnecting the connector removes them from
 the app. Because the server keeps no record of tokens it cannot cancel one
 early, but it can cancel all of them at once by changing its encryption key.
 

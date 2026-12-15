@@ -37,8 +37,8 @@ container; Caddy terminates HTTPS and forwards `POST /regon` to it.
    nothing else.
 
 4. Add both parts of [`Caddyfile.snippet`](Caddyfile.snippet) to the
-   Caddyfile. The global options block matters: without it Caddy can write a
-   caller's GUS key to its error log.
+   Caddyfile. The global options block removes sign-in tokens and full IP
+   addresses from Caddy's error log.
 
 5. Point DNS for the hostname at the server, then start everything:
 

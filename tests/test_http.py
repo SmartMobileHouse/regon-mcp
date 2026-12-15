@@ -256,6 +256,21 @@ def test_only_claude_and_loopback_redirects_can_register(gus):
     assert local.status_code == 201
 
 
+def test_every_client_is_registered_as_public(gus):
+    with _http() as http:
+        response = http.post(
+            "/regon/register",
+            json={
+                "redirect_uris": [CALLBACK],
+                "token_endpoint_auth_method": "client_secret_basic",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+            },
+        ).json()
+    assert response["token_endpoint_auth_method"] == "none"
+    assert "client_secret" not in response
+
+
 def test_a_code_works_once_and_only_with_its_verifier_and_client(gus):
     with _http() as http:
         client_id = _register(http).json()["client_id"]
@@ -280,7 +295,12 @@ def test_refresh_rotates_tokens_and_keeps_the_key(gus):
             data={"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": client_id},
         ).json()
         response = _call(http, {"Authorization": f"Bearer {refreshed['access_token']}"})
+        reused = http.post(
+            "/regon/token",
+            data={"grant_type": "refresh_token", "refresh_token": tokens["refresh_token"], "client_id": client_id},
+        )
     assert refreshed["refresh_token"] != tokens["refresh_token"]
+    assert reused.json()["error"] == "invalid_grant"  # a replaced refresh token is spent
     assert json.loads(_text(response))["count"] == 1
     assert gus.actions(USER_KEY)[-3:] == ["Zaloguj", "DaneSzukajPodmioty", "Wyloguj"]
 

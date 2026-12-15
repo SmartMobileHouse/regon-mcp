@@ -8,14 +8,16 @@ it travels only inside the tokens the client holds.
 The server keeps no database. Client registrations, sign-in requests,
 authorization codes and tokens are all sealed with one server secret
 (``REGON_TOKEN_SECRET``): encrypted so nobody else can read them, and
-authenticated so nobody can alter them. The only state kept is a short-lived
-in-memory list of codes already exchanged, so each code works once.
+authenticated so nobody can alter them. The only state kept is in memory: the
+codes and refresh tokens already used, so each works once (forgotten when they
+would have expired, and on restart).
 
 Consequences of being stateless, accepted on purpose:
 - A token cannot be revoked individually. Tokens expire (access: 1 hour,
   refresh: 30 days, renewed on use, and never beyond 90 days after the
   sign-in); rotating REGON_TOKEN_SECRET revokes all.
-- A replaced refresh token stays valid until it expires.
+- A restart forgets which codes and refresh tokens were used; a used one
+  could then be replayed until it expires.
 """
 
 from __future__ import annotations
@@ -123,6 +125,7 @@ class _Code(AuthorizationCode):
 class _Refresh(RefreshToken):
     gus_key: str = Field(repr=False)
     signed_in_at: int
+    jti: str
 
 
 class GusKeyProvider:
@@ -131,7 +134,7 @@ class GusKeyProvider:
     def __init__(self, sealer: Sealer, public_url: str):
         self._sealer = sealer
         self.public_url = public_url.rstrip("/")
-        self._used_codes: dict[str, float] = {}  # code id -> when it expires
+        self._used: dict[str, float] = {}  # used code/refresh id -> when it expires
 
     # ---- clients (RFC 7591 dynamic registration) ---------------------------
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
@@ -142,6 +145,12 @@ class GusKeyProvider:
                     "This server signs in only Claude (https://claude.ai/api/mcp/auth_callback) "
                     "and local clients on a loopback address.",
                 )
+        # Every client is public and proves itself with PKCE, as Claude does.
+        # A client secret would add nothing, and the SDK cannot check one sent
+        # by HTTP Basic alone.
+        client_info.token_endpoint_auth_method = "none"
+        client_info.client_secret = None
+        client_info.client_secret_expires_at = None
         record = client_info.model_dump(mode="json", exclude={"client_id"}, exclude_none=True)
         # The client id *is* the sealed registration: nothing to store.
         client_info.client_id = self._sealer.seal("client", record, ttl=None)
@@ -186,7 +195,7 @@ class GusKeyProvider:
         body = self._sealer.open("code", authorization_code)
         if body is None or body["client"] != _digest(client.client_id):
             return None
-        if body["jti"] in self._used_codes:
+        if body["jti"] in self._used:
             return None  # each code works once
         return _Code(
             code=authorization_code,
@@ -205,11 +214,15 @@ class GusKeyProvider:
         self, client: OAuthClientInformationFull, authorization_code: _Code
     ) -> OAuthToken:
         now = time.time()
-        self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
-        self._used_codes[authorization_code.jti] = authorization_code.expires_at
+        self._mark_used(authorization_code.jti, authorization_code.expires_at)
         return self._tokens(
             client.client_id, authorization_code.gus_key, authorization_code.scopes, int(now)
         )
+
+    def _mark_used(self, jti: str, expires_at: float) -> None:
+        now = time.time()
+        self._used = {j: exp for j, exp in self._used.items() if exp > now}
+        self._used[jti] = expires_at
 
     # ---- tokens ------------------------------------------------------------
     def _tokens(
@@ -221,7 +234,9 @@ class GusKeyProvider:
             access_token=self._sealer.seal("access", payload, min(ACCESS_TTL, remaining)),
             expires_in=min(ACCESS_TTL, remaining),
             refresh_token=self._sealer.seal(
-                "refresh", {**payload, "since": signed_in_at}, min(REFRESH_TTL, remaining)
+                "refresh",
+                {**payload, "since": signed_in_at, "jti": secrets.token_urlsafe(16)},
+                min(REFRESH_TTL, remaining),
             ),
             scope=" ".join(scopes) or None,
         )
@@ -232,7 +247,7 @@ class GusKeyProvider:
         body = self._sealer.open("refresh", refresh_token)
         if body is None or body["client"] != _digest(client.client_id):
             return None
-        if body["since"] + MAX_SIGN_IN_AGE <= time.time():
+        if body["since"] + MAX_SIGN_IN_AGE <= time.time() or body["jti"] in self._used:
             return None
         return _Refresh(
             token=refresh_token,
@@ -242,11 +257,13 @@ class GusKeyProvider:
             resource=self.public_url,
             gus_key=body["key"],
             signed_in_at=body["since"],
+            jti=body["jti"],
         )
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: _Refresh, scopes: list[str]
     ) -> OAuthToken:
+        self._mark_used(refresh_token.jti, refresh_token.expires_at)  # rotation: one use each
         return self._tokens(
             client.client_id,
             refresh_token.gus_key,

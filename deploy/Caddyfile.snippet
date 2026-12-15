@@ -13,6 +13,8 @@
 			wrap json
 			fields {
 				request>headers>Authorization delete
+				# Sent by connectors set up for regon-mcp 0.3; remove once none are left.
+				request>headers>X-Api-Key delete
 				request>remote_ip ip_mask {
 					ipv4 24
 					ipv6 48
@@ -42,6 +44,8 @@ mcp.example.com {
 			# Exactly the address Caddy saw, so a client cannot fake it. The
 			# server uses it only to limit how fast one caller may go.
 			header_up X-Forwarded-For {remote_host}
+			# regon-mcp 0.3 read the key from this header; 0.4 ignores it.
+			header_up -X-Api-Key
 		}
 	}
 	handle {

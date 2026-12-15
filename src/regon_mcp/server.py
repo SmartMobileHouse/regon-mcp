@@ -80,7 +80,7 @@ def _source() -> dict:
             "Public test key in use — the GUS test database is anonymized and "
             "returns limited or no data. For live results, set REGON_API_KEY to "
             "a production USER_KEY (and REGON_ENV=prod), or on a hosted server "
-            "send your own key in the X-Api-Key request header."
+            "reconnect and sign in with your own GUS key instead of the test key."
         )
     return source
 

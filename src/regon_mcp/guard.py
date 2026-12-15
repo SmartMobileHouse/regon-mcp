@@ -18,7 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from . import runtime
 from .client import RegonClient, RegonConfig, TEST_KEY
-from .oauth import key_environment
+from .oauth import key_environment, key_fingerprint
 from .errors import RegonAuthError, RegonError, RegonProtocolError, RegonTransportError
 
 _BUSY = (
@@ -86,7 +86,18 @@ def address_of(headers, client) -> Optional[str]:
     return getattr(client, "host", None)
 
 
-def _caller_address(ctx: Optional[Context]) -> Optional[str]:
+def _caller_id(ctx: Optional[Context]) -> Optional[str]:
+    """Who a call counts against for per-caller throttling.
+
+    A signed-in call is counted per GUS key: Claude's requests all come from
+    Anthropic's servers, so their network address says nothing about the user.
+    """
+    token = get_access_token()
+    provider = runtime.current().auth
+    if token is not None and provider is not None:
+        key = provider.key_for(token.token)
+        if key:
+            return key_fingerprint(key)
     headers = _headers(ctx)
     if headers is None:
         return None
@@ -100,7 +111,7 @@ def _admitted(ctx: Optional[Context]) -> Iterator[None]:
     if throttle is None:
         yield
         return
-    if not throttle.acquire(_caller_address(ctx)):
+    if not throttle.acquire(_caller_id(ctx)):
         raise ToolError(_BUSY)
     try:
         yield

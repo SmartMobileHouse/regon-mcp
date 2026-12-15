@@ -62,9 +62,11 @@ fails because the service is unavailable, the web server records an error
 entry with the time and a shortened IP address (its last part removed), never
 your GUS key or what you looked up.
 
-To stop one caller from crowding out the others, the server holds the IP
-address of recent callers in memory for a short time, normally under half a
-minute after their last request. It is never written to disk.
+To stop one user from crowding out the others, the server keeps in memory,
+for a short time (normally under half a minute after the last request), a
+fingerprint of each recent user's GUS key (a one-way hash, from which the key
+cannot be recovered) and the IP address of recent sign-in attempts. Neither is
+written to disk.
 
 ## Personal data in the register
 

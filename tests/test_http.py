@@ -71,22 +71,25 @@ def gus(monkeypatch):
     return fake
 
 
-def _http(public_url=PUBLIC_URL, behind_proxy=False, **limits):
+def _http(public_url=PUBLIC_URL, behind_proxy=False, secret=None, **limits):
     """The real app; ``limits`` are Throttle arguments, for tests that need tight ones."""
     app = cli.build_http_app(
         public_url=public_url,
         behind_proxy=behind_proxy,
         throttle=Throttle(**limits) if limits else None,
-        secret=Fernet.generate_key().decode(),
+        secret=secret or Fernet.generate_key().decode(),
     )
     parsed = urlparse(public_url)
     return TestClient(app, base_url=f"{parsed.scheme}://{parsed.netloc}")
 
 
+def _mint(provider, key):
+    return provider._tokens("test-client", key, [], int(time.time()), "sign-in-id", 0)
+
+
 def _bearer(key):
     """Headers carrying a valid access token for ``key``, minted directly."""
-    token = runtime.current().auth._tokens("test-client", key, [], int(time.time())).access_token
-    return {"Authorization": f"Bearer {token}"}
+    return {"Authorization": f"Bearer {_mint(runtime.current().auth, key).access_token}"}
 
 
 def _call(http, headers=None, nip="5261040828", **extra):
@@ -168,7 +171,7 @@ def _sign_in(http, key):
     client_id = _register(http).json()["client_id"]
     request, verifier = _start_sign_in(http, client_id)
     redirect = _submit_key(http, request, key)
-    assert redirect.status_code == 302, redirect.text
+    assert redirect.status_code == 303, redirect.text
     code = parse_qs(urlparse(redirect.headers["location"]).query)["code"][0]
     tokens = _exchange(http, client_id, code, verifier)
     assert tokens.status_code == 200, tokens.text
@@ -194,6 +197,7 @@ def test_unauthenticated_call_points_to_the_sign_in_metadata(gus):
     assert server["token_endpoint"] == f"{PUBLIC_URL}/token"
     assert server["registration_endpoint"] == f"{PUBLIC_URL}/register"
     assert "S256" in server["code_challenge_methods_supported"]
+    assert server["token_endpoint_auth_methods_supported"] == ["none"]
     assert gus.calls == []  # nothing reaches GUS, on the operator's key or any other
 
 
@@ -217,6 +221,8 @@ def test_full_sign_in_flow_uses_the_callers_own_key(gus, caplog):
     assert page.status_code == 200
     assert "frame-ancestors 'none'" in page.headers["content-security-policy"]
     assert "form-action 'self' https://claude.ai" in page.headers["content-security-policy"]
+    assert redirect.status_code == 303  # the browser follows with GET, never re-posts the key
+    assert redirect.headers["referrer-policy"] == "no-referrer"
     assert f"{callback.scheme}://{callback.netloc}{callback.path}" == CALLBACK
     assert query["state"] == ["state-123"]
     payload = json.loads(_text(response))
@@ -254,6 +260,9 @@ def test_only_claude_and_loopback_redirects_can_register(gus):
         local = _register(http, "http://127.0.0.1:33418/callback")
     assert evil.status_code == 400 and evil.json()["error"] == "invalid_redirect_uri"
     assert local.status_code == 201
+    with _http() as http:
+        for bad in ("http://127.0.0.1:33418/cb#frag", "http://user:pw@localhost/cb", "http://[::1]:5000/cb"):
+            assert _register(http, bad).status_code == 400, bad
 
 
 def test_every_client_is_registered_as_public(gus):
@@ -269,6 +278,27 @@ def test_every_client_is_registered_as_public(gus):
         ).json()
     assert response["token_endpoint_auth_method"] == "none"
     assert "client_secret" not in response
+
+
+def test_client_ids_stay_small_whatever_is_registered(gus):
+    with _http() as http:
+        big = http.post(
+            "/regon/register",
+            json={
+                "redirect_uris": [CALLBACK],
+                "token_endpoint_auth_method": "none",
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "client_name": "C" * 5000,
+                "client_uri": "https://example.com/" + "x" * 5000,
+            },
+        ).json()
+        too_many = http.post(
+            "/regon/register",
+            json={"redirect_uris": [f"http://localhost:{p}/cb" for p in range(6)], "response_types": ["code"]},
+        )
+    assert len(big["client_id"]) < 1000
+    assert too_many.status_code == 400
 
 
 def test_a_code_works_once_and_only_with_its_verifier_and_client(gus):
@@ -315,7 +345,7 @@ def test_invalid_tokens_are_refused(gus, monkeypatch, make_token):
             token = tokens["refresh_token"]
         elif make_token == "other_secret":
             other = oauth.GusKeyProvider(oauth.Sealer(Fernet.generate_key().decode()), PUBLIC_URL)
-            token = other._tokens("x", USER_KEY, [], int(time.time())).access_token
+            token = _mint(other, USER_KEY).access_token
         else:
             token = tokens["access_token"]
             real_time = time.time
@@ -498,26 +528,36 @@ def test_concurrency_cap_refuses_instead_of_queueing(gus):
     assert json.loads(_text(after))["count"] == 1  # the slot was given back
 
 
-def test_one_greedy_caller_does_not_block_another(gus):
-    limits = dict(per_second=1000, per_caller=0.001, behind_proxy=True)  # burst of 1 each
-    with _http(**limits) as http:
-        auth = _bearer(USER_KEY)
-        first = _call(http, {"X-Forwarded-For": "203.0.113.5", **auth})
-        again = _call(http, {"X-Forwarded-For": "203.0.113.5", **auth})
-        other = _call(http, {"X-Forwarded-For": "198.51.100.7", **auth})
-        # A faked earlier entry does not buy a fresh allowance: the last one counts.
-        faked = _call(http, {"X-Forwarded-For": "10.9.9.9, 203.0.113.5", **auth})
+def test_signed_in_calls_are_throttled_per_key_not_per_address(gus):
+    """Claude's calls all come from Anthropic's servers: the key is the caller."""
+    with _http(per_second=1000, per_caller=0.001) as http:  # burst of 1 each
+        first = _call(http, _bearer(USER_KEY))
+        again = _call(http, _bearer(USER_KEY))  # a fresh token for the same key
+        other = _call(http, _bearer(OTHER_KEY))  # same address, other key
     assert not _busy(first) and not _busy(other)
-    assert _busy(again) and _busy(faked)
+    assert _busy(again)
 
 
-def test_forwarded_for_is_ignored_unless_behind_proxy(gus):
-    with _http(per_second=1000, per_caller=0.001) as http:
-        auth = _bearer(USER_KEY)
-        first = _call(http, {"X-Forwarded-For": "203.0.113.5", **auth})
-        other = _call(http, {"X-Forwarded-For": "198.51.100.7", **auth})
-    # Both came from the same real peer, so the header cannot split them.
-    assert not _busy(first) and _busy(other)
+def test_sign_in_attempts_are_counted_per_forwarded_address(gus):
+    with _http(per_second=1000, per_caller=0.001, behind_proxy=True) as http:
+        client_id = _register(http).json()["client_id"]
+        request, _ = _start_sign_in(http, client_id)
+
+        def attempt(forwarded):
+            return http.post(
+                "/regon/sign-in",
+                data={"request": request, "api_key": "notarealkey12345"},
+                headers={"X-Forwarded-For": forwarded},
+                follow_redirects=False,
+            )
+
+        first = attempt("203.0.113.5")
+        again = attempt("203.0.113.5")
+        other = attempt("198.51.100.7")
+        # A faked earlier entry does not buy a fresh allowance: the last one counts.
+        faked = attempt("10.9.9.9, 203.0.113.5")
+    assert "GUS did not accept" in first.text and "GUS did not accept" in other.text
+    assert "Too many attempts" in again.text and "Too many attempts" in faked.text
 
 
 def _fast_refill_throttle(**kwargs):
@@ -542,3 +582,75 @@ def test_idle_callers_are_forgotten_without_the_table_filling():
     time.sleep(0.05)
     assert throttle.acquire("198.51.100.7")
     assert set(throttle._callers) == {"198.51.100.7"}
+
+
+# ---- review fixes -------------------------------------------------------------
+
+def test_tokens_from_another_deployment_sharing_the_secret_are_refused(gus):
+    secret = Fernet.generate_key().decode()
+    elsewhere = oauth.GusKeyProvider(oauth.Sealer(secret), "http://localhost:8000/other")
+    with _http(secret=secret) as http:
+        response = _call(http, {"Authorization": f"Bearer {_mint(elsewhere, USER_KEY).access_token}"})
+    assert response.status_code == 401
+
+
+@pytest.mark.parametrize(
+    "content_type, body",
+    [
+        ("multipart/form-data; boundary=x", b"--x\r\n"),
+        ("application/x-www-form-urlencoded", b"request=a&api_key=" + b"k" * 9000),
+        ("application/x-www-form-urlencoded", b"request=a&request=b&api_key=k"),
+        ("application/x-www-form-urlencoded", b"request=a&api_key=k&extra=1"),
+    ],
+)
+def test_sign_in_accepts_only_a_small_plain_form(gus, content_type, body):
+    with _http() as http:
+        response = http.post(
+            "/regon/sign-in", content=body, headers={"Content-Type": content_type}, follow_redirects=False
+        )
+    assert response.status_code == 400
+    assert gus.calls == []
+
+
+def test_public_url_has_one_canonical_spelling(gus):
+    with _http(public_url="https://MCP.Example.com:443/regon/") as http:
+        server = http.get("/.well-known/oauth-authorization-server/regon").json()
+        client_id = _register(http).json()["client_id"]
+        accepted = http.get(
+            "/regon/authorize",
+            params={
+                "response_type": "code", "client_id": client_id, "redirect_uri": CALLBACK,
+                "code_challenge": "A" * 43, "code_challenge_method": "S256",
+                "resource": "https://mcp.example.com/regon",
+            },
+            follow_redirects=False,
+        )
+    assert server["issuer"] == "https://mcp.example.com/regon"
+    assert urlparse(accepted.headers["location"]).path == "/regon/sign-in"
+
+
+def test_malformed_pkce_challenge_never_reaches_the_sign_in_page(gus):
+    with _http() as http:
+        client_id = _register(http).json()["client_id"]
+        response = http.get(
+            "/regon/authorize",
+            params={
+                "response_type": "code", "client_id": client_id, "redirect_uri": CALLBACK,
+                "code_challenge": "short", "code_challenge_method": "S256",
+            },
+            follow_redirects=False,
+        )
+    location = response.headers["location"]
+    assert location.startswith(CALLBACK) and "error=invalid_request" in location
+
+
+def test_server_remembers_one_entry_per_sign_in_however_often_refreshed(gus):
+    with _http() as http:
+        client_id, tokens = _sign_in(http, USER_KEY)
+        refresh = tokens["refresh_token"]
+        for _ in range(20):
+            refresh = http.post(
+                "/regon/token",
+                data={"grant_type": "refresh_token", "refresh_token": refresh, "client_id": client_id},
+            ).json()["refresh_token"]
+        assert len(runtime.current().auth._sign_ins) == 1

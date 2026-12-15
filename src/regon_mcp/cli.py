@@ -8,14 +8,15 @@ import os
 from typing import Optional
 from urllib.parse import urlparse
 
-from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions
+from mcp.server.auth.routes import build_metadata
+from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.responses import Response
+from starlette.responses import JSONResponse, Response
 
 from . import runtime
 from .client import RegonConfig
 from .guard import address_of
-from .oauth import GusKeyProvider, Sealer, sign_in_endpoint
+from .oauth import GusKeyProvider, Sealer, canonical_url, sign_in_endpoint
 from .server import create_server, mcp
 from .throttle import Throttle
 
@@ -42,7 +43,7 @@ def _public_url(value: str) -> str:
         raise argparse.ArgumentTypeError(
             f"must be the full endpoint URL with a path, e.g. https://mcp.example.com/regon; got {value!r}"
         )
-    return value.rstrip("/")
+    return canonical_url(value)
 
 
 def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
@@ -87,7 +88,23 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     return args
 
 
-def _serve_auth_under(app, prefix: str):
+def _metadata(auth: AuthSettings) -> JSONResponse:
+    """RFC 8414 metadata as the SDK builds it, except that it advertises the
+    one client authentication this server offers: none (public clients)."""
+    metadata = build_metadata(
+        auth.issuer_url,
+        auth.service_documentation_url,
+        auth.client_registration_options,
+        RevocationOptions(),
+    )
+    metadata.token_endpoint_auth_methods_supported = ["none"]
+    return JSONResponse(
+        metadata.model_dump(mode="json", exclude_none=True),
+        headers={"Access-Control-Allow-Origin": "*", "Cache-Control": "public, max-age=3600"},
+    )
+
+
+def _serve_auth_under(app, prefix: str, auth: AuthSettings):
     """Serve the SDK's OAuth endpoints under the server's own path.
 
     The SDK mounts them at the host's root (/authorize, /token, ...), which
@@ -97,12 +114,16 @@ def _serve_auth_under(app, prefix: str):
     """
     internal = ["/authorize", "/token", "/register"]
     public = {prefix + path: path for path in internal}
-    public[f"/.well-known/oauth-authorization-server{prefix}"] = "/.well-known/oauth-authorization-server"
-    hidden = set(public.values())
+    metadata_path = f"/.well-known/oauth-authorization-server{prefix}"
+    hidden = set(public.values()) | {"/.well-known/oauth-authorization-server"}
+    metadata = _metadata(auth)
 
     async def routed(scope, receive, send):
         if scope["type"] == "http":
             path = scope["path"]
+            if path == metadata_path:
+                await metadata(scope, receive, send)
+                return
             if path in public:
                 scope = {**scope, "path": public[path], "raw_path": public[path].encode()}
             elif path in hidden:
@@ -131,6 +152,7 @@ def build_http_app(
             "REGON_TOKEN_SECRET must be set for streamable-http. Generate one with: "
             'python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"'
         )
+    public_url = canonical_url(public_url)
     provider = GusKeyProvider(Sealer(secret), public_url)
     timeout = runtime.load_config().timeout  # fail at startup if the environment is bad
     runtime.use(
@@ -141,16 +163,14 @@ def build_http_app(
             auth=provider,
         )
     )
-    server = create_server(
-        auth=AuthSettings(
-            issuer_url=public_url,
-            resource_server_url=public_url,
-            validate_token_resource=True,
-            service_documentation_url=_DOCS,
-            client_registration_options=ClientRegistrationOptions(enabled=True),
-        ),
-        auth_server_provider=provider,
+    auth = AuthSettings(
+        issuer_url=public_url,
+        resource_server_url=public_url,
+        validate_token_resource=True,
+        service_documentation_url=_DOCS,
+        client_registration_options=ClientRegistrationOptions(enabled=True),
     )
+    server = create_server(auth=auth, auth_server_provider=provider)
     prefix = urlparse(public_url).path
     server.custom_route(f"{prefix}/sign-in", methods=["GET", "POST"])(
         sign_in_endpoint(provider, lambda request: address_of(request.headers, request.client))
@@ -169,7 +189,7 @@ def build_http_app(
         transport_security=_LOCALHOST_ONLY if loopback else _ANY_HOST,
         max_request_body_size=_MAX_REQUEST_BYTES,
     )
-    return _serve_auth_under(app, prefix)
+    return _serve_auth_under(app, prefix, auth)
 
 
 def main(argv: Optional[list[str]] = None) -> None:
@@ -187,6 +207,8 @@ def main(argv: Optional[list[str]] = None) -> None:
         # request. A hosted server keeps neither, and no access log.
         for name in ("mcp", "httpx", "httpcore"):
             logging.getLogger(name).setLevel(logging.WARNING)
-        uvicorn.run(app, host=args.host, port=args.port, access_log=False)
+        # A connection cap, so a flood of open sockets is refused (503)
+        # before it can exhaust the process.
+        uvicorn.run(app, host=args.host, port=args.port, access_log=False, limit_concurrency=100)
     finally:
         runtime.current().close()

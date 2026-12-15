@@ -8,16 +8,16 @@ it travels only inside the tokens the client holds.
 The server keeps no database. Client registrations, sign-in requests,
 authorization codes and tokens are all sealed with one server secret
 (``REGON_TOKEN_SECRET``): encrypted so nobody else can read them, and
-authenticated so nobody can alter them. The only state kept is in memory: the
-codes and refresh tokens already used, so each works once (forgotten when they
-would have expired, and on restart).
+authenticated so nobody can alter them, and each names this server. The only
+state is in memory: the codes already used, and for each sign-in which refresh
+token is current, so each code and refresh token works once.
 
 Consequences of being stateless, accepted on purpose:
 - A token cannot be revoked individually. Tokens expire (access: 1 hour,
   refresh: 30 days, renewed on use, and never beyond 90 days after the
   sign-in); rotating REGON_TOKEN_SECRET revokes all.
-- A restart forgets which codes and refresh tokens were used; a used one
-  could then be replayed until it expires.
+- A restart forgets that state; a spent code or refresh token could then be
+  replayed until it expires.
 """
 
 from __future__ import annotations
@@ -25,10 +25,11 @@ from __future__ import annotations
 import hashlib
 import html
 import json
+import re
 import secrets
 import time
 from typing import Optional
-from urllib.parse import urlencode, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 import anyio
 from cryptography.fernet import Fernet, InvalidToken
@@ -42,7 +43,7 @@ from mcp.server.auth.provider import (
     construct_redirect_uri,
 )
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
-from pydantic import Field
+from pydantic import AnyHttpUrl, Field
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
@@ -61,16 +62,34 @@ SIGN_IN_TTL = 15 * 60
 # Where a client may ask us to send the user back. Claude's web callback, and
 # loopback addresses on any port for local clients such as Claude Code. Any
 # other client is refused at registration, so a sign-in link can never hand a
-# code to a site that could then use someone's key.
+# code to a site that could then use someone's key. (IPv6 loopback is left out:
+# the sign-in page's form-action policy cannot name it.)
 _EXACT_REDIRECTS = {"https://claude.ai/api/mcp/auth_callback"}
-_LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "[::1]", "::1"}
+_LOOPBACK_HOSTS = {"localhost", "127.0.0.1"}
+_MAX_REDIRECTS = 5
+_MAX_URI = 512
+_MAX_STATE = 512
+_PKCE_CHALLENGE = re.compile(r"\A[A-Za-z0-9_-]{43}\Z")  # base64url SHA-256, unpadded
 
 
 def redirect_allowed(uri: str) -> bool:
+    if len(uri) > _MAX_URI:
+        return False
     if uri in _EXACT_REDIRECTS:
         return True
     parsed = urlparse(uri)
-    return parsed.scheme == "http" and (parsed.hostname or "") in _LOOPBACK_HOSTS
+    return (
+        parsed.scheme == "http"
+        and (parsed.hostname or "") in _LOOPBACK_HOSTS
+        and not parsed.fragment
+        and parsed.username is None
+        and parsed.password is None
+    )
+
+
+def canonical_url(url: str) -> str:
+    """One spelling per URL: lower-case host, no default port, no trailing slash."""
+    return str(AnyHttpUrl(url)).rstrip("/")
 
 
 def key_environment(key: str) -> str:
@@ -80,6 +99,11 @@ def key_environment(key: str) -> str:
 
 def looks_like_key(key: str) -> bool:
     return 0 < len(key) <= 64 and key.isascii() and key.isalnum()
+
+
+def key_fingerprint(key: str) -> str:
+    """Tells signed-in callers apart for rate limiting without holding the key."""
+    return "key:" + _digest(key)[:24]
 
 
 def _digest(value: str) -> str:
@@ -120,12 +144,14 @@ class Sealer:
 class _Code(AuthorizationCode):
     gus_key: str = Field(repr=False)
     jti: str
+    signed_in_at: int
 
 
 class _Refresh(RefreshToken):
     gus_key: str = Field(repr=False)
     signed_in_at: int
-    jti: str
+    sign_in_id: str
+    generation: int
 
 
 class GusKeyProvider:
@@ -133,69 +159,119 @@ class GusKeyProvider:
 
     def __init__(self, sealer: Sealer, public_url: str):
         self._sealer = sealer
-        self.public_url = public_url.rstrip("/")
-        self._used: dict[str, float] = {}  # used code/refresh id -> when it expires
+        self.public_url = canonical_url(public_url)
+        self._used_codes: dict[str, float] = {}  # code id -> when it expires
+        # sign-in id -> (generation of its current refresh token, when it ends):
+        # one entry per sign-in, so a spent refresh token is refused.
+        self._sign_ins: dict[str, tuple[int, float]] = {}
+        self._next_sweep = 0.0
+
+    # Every sealed value names this server, so a value made by another
+    # deployment that happens to share the secret is refused here.
+    def _seal(self, kind: str, payload: dict, ttl: Optional[int]) -> str:
+        return self._sealer.seal(kind, {**payload, "aud": self.public_url}, ttl)
+
+    def _open(self, kind: str, sealed: str) -> Optional[dict]:
+        body = self._sealer.open(kind, sealed)
+        return body if body is not None and body.get("aud") == self.public_url else None
+
+    def _sweep(self, now: float) -> None:
+        """Forget spent codes and ended sign-ins, at most once a minute."""
+        if now < self._next_sweep:
+            return
+        self._next_sweep = now + 60
+        self._used_codes = {j: exp for j, exp in self._used_codes.items() if exp > now}
+        self._sign_ins = {i: v for i, v in self._sign_ins.items() if v[1] > now}
 
     # ---- clients (RFC 7591 dynamic registration) ---------------------------
     async def register_client(self, client_info: OAuthClientInformationFull) -> None:
-        for uri in client_info.redirect_uris or []:
-            if not redirect_allowed(str(uri)):
-                raise RegistrationError(
-                    "invalid_redirect_uri",
-                    "This server signs in only Claude (https://claude.ai/api/mcp/auth_callback) "
-                    "and local clients on a loopback address.",
-                )
+        uris = [str(uri) for uri in client_info.redirect_uris or []]
+        if not uris or len(uris) > _MAX_REDIRECTS or not all(map(redirect_allowed, uris)):
+            raise RegistrationError(
+                "invalid_redirect_uri",
+                "This server signs in only Claude (https://claude.ai/api/mcp/auth_callback) "
+                f"and local clients on a loopback address, with at most {_MAX_REDIRECTS} redirect URIs.",
+            )
         # Every client is public and proves itself with PKCE, as Claude does.
         # A client secret would add nothing, and the SDK cannot check one sent
         # by HTTP Basic alone.
         client_info.token_endpoint_auth_method = "none"
         client_info.client_secret = None
         client_info.client_secret_expires_at = None
-        record = client_info.model_dump(mode="json", exclude={"client_id"}, exclude_none=True)
-        # The client id *is* the sealed registration: nothing to store.
-        client_info.client_id = self._sealer.seal("client", record, ttl=None)
+        client_info.client_name = (client_info.client_name or "")[:80] or None
+        client_info.grant_types = [
+            g for g in client_info.grant_types if g in ("authorization_code", "refresh_token")
+        ]
+        client_info.response_types = ["code"]
+        # The client id *is* the sealed registration, holding only what is
+        # needed later, so it stays small and nothing is stored.
+        record = {
+            "uris": uris,
+            "name": client_info.client_name,
+            "grants": client_info.grant_types,
+            "issued": client_info.client_id_issued_at,
+        }
+        client_info.client_id = self._seal("client", record, ttl=None)
 
     async def get_client(self, client_id: str) -> Optional[OAuthClientInformationFull]:
-        record = self._sealer.open("client", client_id)
+        record = self._open("client", client_id)
         if record is None:
             return None
-        record.pop("kind")
-        return OAuthClientInformationFull.model_validate({**record, "client_id": client_id})
+        return OAuthClientInformationFull(
+            client_id=client_id,
+            redirect_uris=record["uris"],
+            client_name=record["name"],
+            grant_types=record["grants"],
+            response_types=["code"],
+            token_endpoint_auth_method="none",
+            client_id_issued_at=record["issued"],
+        )
 
     # ---- authorization -----------------------------------------------------
     async def authorize(self, client: OAuthClientInformationFull, params: AuthorizationParams) -> str:
-        if params.resource and params.resource.rstrip("/") != self.public_url:
-            raise AuthorizeError("invalid_target", "This server issues tokens only for itself.")
+        if params.resource:
+            try:
+                resource = canonical_url(params.resource)
+            except ValueError:
+                resource = None
+            if resource != self.public_url:
+                raise AuthorizeError("invalid_target", "This server issues tokens only for itself.")
+        if not _PKCE_CHALLENGE.match(params.code_challenge):
+            raise AuthorizeError("invalid_request", "code_challenge must be an S256 PKCE challenge.")
+        if params.state is not None and len(params.state) > _MAX_STATE:
+            raise AuthorizeError("invalid_request", "state is too long.")
         pending = {
             "client": _digest(client.client_id),
-            "client_name": (client.client_name or "")[:80],
+            "client_name": client.client_name or "",
             "redirect_uri": str(params.redirect_uri),
             "explicit": params.redirect_uri_provided_explicitly,
             "challenge": params.code_challenge,
             "state": params.state,
             "scopes": params.scopes or [],
         }
-        request = self._sealer.seal("pending", pending, SIGN_IN_TTL)
+        request = self._seal("pending", pending, SIGN_IN_TTL)
         return f"{self.public_url}/sign-in?{urlencode({'request': request})}"
 
     def open_pending(self, request: str) -> Optional[dict]:
-        return self._sealer.open("pending", request)
+        return self._open("pending", request)
 
     def issue_code(self, pending: dict, gus_key: str) -> str:
         """The redirect URL that hands the client its authorization code."""
         fields = {k: pending[k] for k in ("client", "redirect_uri", "explicit", "challenge", "scopes")}
-        code = self._sealer.seal(
-            "code", {**fields, "key": gus_key, "jti": secrets.token_urlsafe(16)}, CODE_TTL
+        code = self._seal(
+            "code",
+            {**fields, "key": gus_key, "jti": secrets.token_urlsafe(16), "since": int(time.time())},
+            CODE_TTL,
         )
         return construct_redirect_uri(pending["redirect_uri"], code=code, state=pending["state"])
 
     async def load_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: str
     ) -> Optional[_Code]:
-        body = self._sealer.open("code", authorization_code)
+        body = self._open("code", authorization_code)
         if body is None or body["client"] != _digest(client.client_id):
             return None
-        if body["jti"] in self._used:
+        if body["jti"] in self._used_codes:
             return None  # each code works once
         return _Code(
             code=authorization_code,
@@ -208,47 +284,49 @@ class GusKeyProvider:
             resource=self.public_url,
             gus_key=body["key"],
             jti=body["jti"],
+            signed_in_at=body["since"],
         )
 
     async def exchange_authorization_code(
         self, client: OAuthClientInformationFull, authorization_code: _Code
     ) -> OAuthToken:
         now = time.time()
-        self._mark_used(authorization_code.jti, authorization_code.expires_at)
+        self._sweep(now)
+        self._used_codes[authorization_code.jti] = authorization_code.expires_at
+        sign_in_id = secrets.token_urlsafe(12)
+        since = authorization_code.signed_in_at
+        self._sign_ins[sign_in_id] = (0, since + MAX_SIGN_IN_AGE)
         return self._tokens(
-            client.client_id, authorization_code.gus_key, authorization_code.scopes, int(now)
+            client.client_id, authorization_code.gus_key, authorization_code.scopes,
+            since, sign_in_id, 0,
         )
-
-    def _mark_used(self, jti: str, expires_at: float) -> None:
-        now = time.time()
-        self._used = {j: exp for j, exp in self._used.items() if exp > now}
-        self._used[jti] = expires_at
 
     # ---- tokens ------------------------------------------------------------
     def _tokens(
-        self, client_id: str, gus_key: str, scopes: list[str], signed_in_at: int
+        self, client_id: str, gus_key: str, scopes: list[str],
+        signed_in_at: int, sign_in_id: str, generation: int,
     ) -> OAuthToken:
         payload = {"client": _digest(client_id), "key": gus_key, "scopes": scopes}
         remaining = signed_in_at + MAX_SIGN_IN_AGE - int(time.time())
+        refresh = {**payload, "since": signed_in_at, "sid": sign_in_id, "gen": generation}
         return OAuthToken(
-            access_token=self._sealer.seal("access", payload, min(ACCESS_TTL, remaining)),
+            access_token=self._seal("access", payload, min(ACCESS_TTL, remaining)),
             expires_in=min(ACCESS_TTL, remaining),
-            refresh_token=self._sealer.seal(
-                "refresh",
-                {**payload, "since": signed_in_at, "jti": secrets.token_urlsafe(16)},
-                min(REFRESH_TTL, remaining),
-            ),
+            refresh_token=self._seal("refresh", refresh, min(REFRESH_TTL, remaining)),
             scope=" ".join(scopes) or None,
         )
 
     async def load_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: str
     ) -> Optional[_Refresh]:
-        body = self._sealer.open("refresh", refresh_token)
+        body = self._open("refresh", refresh_token)
         if body is None or body["client"] != _digest(client.client_id):
             return None
-        if body["since"] + MAX_SIGN_IN_AGE <= time.time() or body["jti"] in self._used:
+        if body["since"] + MAX_SIGN_IN_AGE <= time.time():
             return None
+        current = self._sign_ins.get(body["sid"])
+        if current is not None and current[0] != body["gen"]:
+            return None  # already replaced: each refresh token works once
         return _Refresh(
             token=refresh_token,
             client_id=client.client_id,
@@ -257,22 +335,25 @@ class GusKeyProvider:
             resource=self.public_url,
             gus_key=body["key"],
             signed_in_at=body["since"],
-            jti=body["jti"],
+            sign_in_id=body["sid"],
+            generation=body["gen"],
         )
 
     async def exchange_refresh_token(
         self, client: OAuthClientInformationFull, refresh_token: _Refresh, scopes: list[str]
     ) -> OAuthToken:
-        self._mark_used(refresh_token.jti, refresh_token.expires_at)  # rotation: one use each
+        self._sweep(time.time())
+        generation = refresh_token.generation + 1
+        self._sign_ins[refresh_token.sign_in_id] = (
+            generation, refresh_token.signed_in_at + MAX_SIGN_IN_AGE,
+        )
         return self._tokens(
-            client.client_id,
-            refresh_token.gus_key,
-            scopes or refresh_token.scopes,
-            refresh_token.signed_in_at,
+            client.client_id, refresh_token.gus_key, scopes or refresh_token.scopes,
+            refresh_token.signed_in_at, refresh_token.sign_in_id, generation,
         )
 
     async def load_access_token(self, token: str) -> Optional[AccessToken]:
-        body = self._sealer.open("access", token)
+        body = self._open("access", token)
         if body is None:
             return None
         return AccessToken(
@@ -280,12 +361,12 @@ class GusKeyProvider:
             client_id=body["client"],
             scopes=body["scopes"],
             expires_at=body["exp"],
-            resource=self.public_url,
+            resource=body["aud"],
         )
 
     def key_for(self, access_token: str) -> Optional[str]:
         """The GUS key sealed inside a valid access token."""
-        body = self._sealer.open("access", access_token)
+        body = self._open("access", access_token)
         return None if body is None else body["key"]
 
     async def revoke_token(self, token) -> None:  # revocation is not offered
@@ -359,6 +440,32 @@ def _expired() -> HTMLResponse:
     )
 
 
+_MAX_FORM_BYTES = 8 * 1024
+
+
+async def _read_form(request: Request) -> Optional[dict]:
+    """The sign-in form's two fields, read with a size cap; None if malformed.
+
+    Only a small URL-encoded body is accepted (no multipart, no file
+    uploads), and it is read before anything else is done with it.
+    """
+    content_type = request.headers.get("content-type", "").split(";")[0].strip().lower()
+    if content_type != "application/x-www-form-urlencoded":
+        return None
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > _MAX_FORM_BYTES:
+            return None
+    try:
+        fields = parse_qs(body.decode("utf-8"), keep_blank_values=True, max_num_fields=2, strict_parsing=True)
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if set(fields) != {"request", "api_key"} or any(len(v) != 1 for v in fields.values()):
+        return None
+    return {name: values[0] for name, values in fields.items()}
+
+
 def sign_in_endpoint(provider: GusKeyProvider, address_of):
     """Starlette endpoint for GET and POST on the sign-in page."""
 
@@ -368,9 +475,10 @@ def sign_in_endpoint(provider: GusKeyProvider, address_of):
             pending = provider.open_pending(sealed)
             return _expired() if pending is None else _form(sealed, pending)
 
-        form = await request.form()
-        sealed = str(form.get("request", ""))
-        key = str(form.get("api_key", "")).strip()
+        form = await _read_form(request)
+        if form is None:
+            return _page("<h1>This request could not be read</h1>", status=400)
+        sealed, key = form["request"], form["api_key"].strip()
         pending = provider.open_pending(sealed)
         if pending is None:
             return _expired()
@@ -388,7 +496,12 @@ def sign_in_endpoint(provider: GusKeyProvider, address_of):
         finally:
             if throttle is not None:
                 throttle.release()
-        return RedirectResponse(provider.issue_code(pending, key), status_code=302)
+        # 303, not 302: the browser must follow with a GET, never re-post the key.
+        return RedirectResponse(
+            provider.issue_code(pending, key),
+            status_code=303,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
 
     return endpoint
 

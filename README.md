@@ -149,11 +149,13 @@ Claude (`https://claude.ai/api/mcp/auth_callback`) or to a loopback address,
 so a sign-in link cannot hand a code to another site.
 
 **Built-in limits.** At most 8 lookups run at once and 5 a second across all
-callers, and 1 a second (bursts of 10) from one address, sign-in attempts
-included; the rest are refused with a "try again" error. Behind your own
-reverse proxy add `--behind-proxy`, so callers are told apart by the address
-the proxy reports in `X-Forwarded-For`. Responses from GUS are capped in size
-and time. The server keeps no access log and does not log requests.
+callers, and 1 a second (bursts of 10) per signed-in GUS key; sign-in attempts
+are limited the same way per network address. The rest are refused with a
+"try again" error. Lookups are counted per key because Claude's requests all
+come from Anthropic's servers. Behind your own reverse proxy add
+`--behind-proxy`, so sign-in attempts are told apart by the address the proxy
+reports in `X-Forwarded-For`. Responses from GUS are capped in size and time.
+The server keeps no access log and does not log requests.
 
 ## Configuration
 
